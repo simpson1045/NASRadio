@@ -1,4 +1,4 @@
-/* NASRadio TV (ELKO) only: injected by the /cast/tv.html route, never on the C2. */
+/* NASRadio TV (the TV PC) only: injected by the /cast/tv.html route, never on the C2. */
 
 /* No mouse pointer parked on the TV screen. */
 body.local-mode,
@@ -7,7 +7,7 @@ body.local-mode * {
 }
 
 /* Sizes match the C2 on their own now: the TV app zooms the page to the
-   C2's 1280x720 layout (tv-app/main.js, Nov 14, 2026). The ELKO-only bigger
-   scrubber / time labels that lived here were making up for ELKO laying out
+   C2's 1280x720 layout (tv-app/main.js, Nov 14, 2026). The the TV PC-only bigger
+   scrubber / time labels that lived here were making up for the TV PC laying out
    at 1707x960 or 1920x1080 and are gone; to resize anything, change
    receiver.css so both screens stay the same. */

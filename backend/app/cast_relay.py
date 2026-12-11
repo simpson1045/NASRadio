@@ -1,12 +1,12 @@
 """Cast sessions for NASRadio players that aren't Chromecasts.
 
-The NASRadio TV app on ELKO shows the same receiver page the C2 casts
+The NASRadio TV app on the TV PC shows the same receiver page the C2 casts
 (served as /cast/tv.html, with caf_local.js standing in for Google's CAF
 SDK). Instead of Google's TLS socket it talks to us over Socket.IO, on the
 /castdev namespace, carrying the very same Cast messages (receiver, media,
 heartbeat and our custom namespace). RelayCastSession is a
 HeadlessCastSession with only the transport swapped, so queues, UP_NEXT,
-lyrics, repeat, resume and house_music work on ELKO exactly as on the TV.
+lyrics, repeat, resume and house_music work on the TV PC exactly as on the TV.
 
 Address a player by name as the cast "device": {"device": "elko"}.
 """
@@ -24,9 +24,22 @@ from app import cast_sender as cs
 from app.extensions import socketio
 
 NAMESPACE = "/castdev"
-RELAY_PLAYERS = {"ELKO"}
-# ADMS flips the living room into music mode for a cast to ELKO (TV HDMI_2,
-# Denon 8K, ELKO's display DENON-AVR only at 120 Hz) and starts NASRadio TV.
+def _relay_players():
+    """Players that relay casts to a PC's TV screen: NASRADIO_RELAY_PLAYERS
+    (comma-separated) or a relay_players file next to the cast state; "TV"
+    by default. A player's name is set in its nasradio-tv.json."""
+    raw = os.environ.get("NASRADIO_RELAY_PLAYERS", "").strip()
+    if not raw:
+        try:
+            with open(os.path.join(os.path.dirname(cs.CAST_STATE_PATH), "relay_players")) as f:
+                raw = f.read().strip()
+        except OSError:
+            raw = ""
+    return {p.strip().upper() for p in (raw or "TV").split(",") if p.strip()}
+
+
+# ADMS flips the living room into music mode for a cast to the TV PC (TV HDMI_2,
+# Denon 8K, the TV PC's display DENON-AVR only at 120 Hz) and starts NASRadio TV.
 # Its address comes from NASRADIO_ADMS_ROOM_URL or the adms_room_url file next
 # to adms_room_key in the data dir; installs without ADMS have neither and
 # skip the room setup.
@@ -39,7 +52,7 @@ _key = None
 def relay_name(host):
     """The player's canonical name when `host` names a relay player."""
     name = (host or "").strip().upper()
-    return name if name in RELAY_PLAYERS else None
+    return name if name in _relay_players() else None
 
 
 def _player_key():
@@ -83,13 +96,21 @@ def _adms_room_key():
 
 def _pause_desktop_app(name):
     """The desktop NASRadio app on the same PC would play over the TV app
-    (Oct 30: two songs at once on ELKO). Pause it through the app-to-app
+    (Oct 30: two songs at once on the TV PC). Pause it through the app-to-app
     remote control (device_sync). The app only obeys while it believes it's
     being controlled, so wrap the pause in start/end, unless a real
-    controller (Matt's phone) already holds it."""
+    controller (simpson1045's phone) already holds it."""
     from app import device_sync as ds
     for device_id, d in list(ds.connected_devices.items()):
-        if (d.get("device_name") or "").strip().upper() != name:
+        # The app registers under the PC's Windows name ("DESKTOP-TVPC"),
+        # not the player name: match both (never matched before Nov 29).
+        dn = (d.get("device_name") or "").strip().upper()
+        if dn != name and not dn.endswith("-" + name):
+            continue
+        if d.get("tv_host") == name:
+            # The desktop app hosts this TV screen itself (TV mode): it
+            # pauses its own playback, and commands sent to it go to the
+            # cast, so a pause here would hit the cast being replaced.
             continue
         room = f"device:{device_id}"
         held = device_id in ds.remote_sessions
@@ -141,8 +162,8 @@ def _auto_rejoin(name):
     if not st or st.get("stopped") or st.get("player_state") not in ("PLAYING", "BUFFERING", "PAUSED"):
         return
     # Same limit as the TV's auto-resume: a cast whose state hasn't moved in
-    # 15 min ended without a clean stop (ELKO slept, the app was closed...).
-    # Without this, every reconnect (ELKO booting, the TV app restarting)
+    # 15 min ended without a clean stop (the TV PC slept, the app was closed...).
+    # Without this, every reconnect (the TV PC booting, the TV app restarting)
     # re-attached to a cast that had been over for hours or days.
     age = time.time() - float(st.get("updated_at") or 0)
     if age > cs.AUTO_RESUME_MAX_AGE_SEC:

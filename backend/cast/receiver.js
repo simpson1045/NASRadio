@@ -592,7 +592,7 @@ try { localStorage.removeItem('nasradio_crossfade'); } catch (e) {}
 let trackGain = 1;
 
 function applyTrackGain() {
-  // ELKO plays through mpv (caf_local.js window.__nasradioMediaEl), not
+  // the TV PC plays through mpv (caf_local.js window.__nasradioMediaEl), not
   // this element; the Chromecast plays through this element.
   const el = window.__nasradioMediaEl || castAudioEl;
   if (el.volume !== trackGain) el.volume = trackGain;
@@ -672,7 +672,7 @@ let lyricsWanted = false;
 //   'drift' = never parks: between one line's time and the next the text
 //             slides at a constant speed, so each line reaches centre as it
 //             starts. ~0.5 px per frame for a 4 s line, like the scrubber
-//             fill that looks smooth at 30 fps (v47, the default; Matt saw
+//             fill that looks smooth at 30 fps (v47, the default; simpson1045 saw
 //             no difference between tween and css).
 // Switched live with SCROLL_MODE to compare by eye.
 let _lyricsScrollMode = 'drift';
@@ -723,6 +723,96 @@ function _showArtworkPlaceholder(customData) {
 // re-runs updateMediaInfo many times per song, so answers are cached.
 const _albumYears = new Map(); // songId -> year (0 = unknown)
 let _albumYearPending = null;
+
+// ── Spoken word (audiobooks + podcasts), v51 ──────────────────────────
+// /api/cast/song-info answers with a 'spoken' block for books and podcast
+// episodes ({kind, duration, chapters:[{s,t}], author, narrator, series,
+// seriesLabel}). Asked for every song, so a phone-started cast gets the
+// book layout too, not just the backend's.
+const _spokenInfo = new Map();  // songId -> spoken block (null = music)
+let _spoken = null;             // the playing song's block
+const chapterLineEl = document.getElementById('chapter-line');
+const bookBarFill = document.getElementById('book-bar-fill');
+const bookElapsedEl = document.getElementById('book-elapsed');
+const bookLeftEl = document.getElementById('book-left');
+let _lastSpokenText = '';
+
+function _hm(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`;
+}
+
+let _currentTitle = '';
+
+// Star Wars books get the lightsaber scrubber. Their titles ("Heir to the
+// Empire") don't say Star Wars, but the series does; the sender only looks
+// at album + title. Same colours as the music side (_special_waveform).
+function _spokenWaveform(block, title) {
+  if (!block || !/star wars/i.test(block.series || '')) return null;
+  const t = `${title || ''} ${block.series || ''}`.toLowerCase();
+  if (/(darth|sith|dark lord|vader|emperor|palpatine|kylo|order 66|dooku|grievous)/.test(t)) {
+    return 'lightsaber:red';
+  }
+  if (/(yoda|dagobah|qui-gon|qui gon)/.test(t)) return 'lightsaber:green';
+  if (/mace windu/.test(t)) return 'lightsaber:purple';
+  return 'lightsaber:blue';
+}
+
+// "Jurassic Park · Book 1  ·  Narrated by Scott Brick" for a book (null otherwise).
+function _spokenAlbumText(block) {
+  if (!block || block.kind !== 'book') return null;
+  const bits = [];
+  if (block.series) bits.push(block.seriesLabel
+    ? `${block.series} · ${block.seriesLabel}` : block.series);
+  if (block.narrator) bits.push(`Narrated by ${block.narrator}`);
+  return bits.length ? bits.join('  ·  ') : null;
+}
+
+function _applySpoken(block) {
+  _spoken = block || null;
+  _lastSpokenText = '';
+  const on = !!(_spoken && _spoken.chapters && _spoken.chapters.length >= 2);
+  document.body.classList.toggle('spoken-mode', on);
+  const line = _spokenAlbumText(_spoken);
+  if (line) setScrollingText(albumEl, line);
+  const saber = _spokenWaveform(_spoken, _currentTitle);
+  if (saber) specialWaveform = saber;
+}
+
+// Chapter scrubber + whole-book bar (called from updateProgress).
+function _updateSpokenProgress(currentTime, duration) {
+  const ch = _spoken.chapters;
+  let i = 0;
+  for (let k = 0; k < ch.length; k++) if (ch[k].s <= currentTime) i = k;
+  const start = ch[i].s;
+  let end = i + 1 < ch.length ? ch[i + 1].s : duration;
+  if (!(end > start)) end = start + 1;
+  const inCh = Math.max(0, Math.min(currentTime - start, end - start));
+  if (!_perfNoWave) drawWaveform(inCh / (end - start));
+  const now = Date.now();
+  if (now - _lastLyricsUpdate > 250) {
+    _lastLyricsUpdate = now;
+    const timeText = formatTime(inCh);
+    if (timeText !== _lastTimeText) {
+      currentTimeEl.textContent = timeText;
+      totalTimeEl.textContent = '-' + formatTime((end - start) - inCh);
+      _lastTimeText = timeText;
+    }
+    const line = `${i + 1} of ${ch.length}  ·  ${ch[i].t || ''}`;
+    if (line !== _lastSpokenText) {
+      chapterLineEl.textContent = line;
+      _lastSpokenText = line;
+    }
+    const total = duration > 0 ? duration : (_spoken.duration || 0);
+    if (total > 0) {
+      bookBarFill.style.width = `${Math.min(100, (currentTime / total) * 100)}%`;
+      bookElapsedEl.textContent = `${_hm(currentTime)} of ${_hm(total)}`;
+      bookLeftEl.textContent = `${_hm(total - currentTime)} left`;
+    }
+  }
+}
 function _albumLine(album, songId, artUrl) {
   const base = (album && album !== 'Unknown Album') ? album : '';
   if (typeof songId !== 'number' || songId <= 0) return album;
@@ -743,9 +833,11 @@ function _albumLine(album, songId, artUrl) {
         .catch(() => null)
         .then(info => {
           _albumYears.set(songId, (info && info.album_year) || 0);
+          _spokenInfo.set(songId, (info && info.spoken) || null);
           if (_albumYearPending === songId) _albumYearPending = null;
           if (currentSongId === songId) {
             setScrollingText(albumEl, _albumLine(album, songId, artUrl));
+            _applySpoken(_spokenInfo.get(songId));
           }
         });
     }
@@ -780,9 +872,10 @@ function updateMediaInfo(mediaInfo) {
   titleEl.className = 'fade-in';
   setScrollingText(artistEl, artist);
   artistEl.className = 'fade-in';
-  setScrollingText(albumEl, stash ? album : _albumLine(
+  const _bookLine = _spokenAlbumText(_spokenInfo.get(customData.songId));
+  setScrollingText(albumEl, stash ? album : (_bookLine || _albumLine(
     album, customData.songId,
-    ((metadata.images || [])[0] || {}).url));
+    ((metadata.images || [])[0] || {}).url)));
   albumEl.className = 'fade-in';
 
   // Lyrics view header
@@ -828,8 +921,11 @@ function updateMediaInfo(mediaInfo) {
     _showArtworkPlaceholder(customData);
   }
 
-  // Special waveform mode
-  specialWaveform = customData.specialWaveform || null;
+  // Special waveform mode (a Star Wars book: from its series, see
+  // _spokenWaveform)
+  _currentTitle = title;
+  specialWaveform = customData.specialWaveform ||
+    _spokenWaveform(_spokenInfo.get(customData.songId), title) || null;
 
   // Track current song id and reset retry state if we just transitioned
   // to a different song. New song → waveform should be null and the
@@ -843,6 +939,8 @@ function updateMediaInfo(mediaInfo) {
     : null;
   if (newSongId !== null && newSongId !== currentSongId) {
     currentSongId = newSongId;
+    // Book layout from the cache, else off until song-info answers.
+    _applySpoken(_spokenInfo.has(newSongId) ? _spokenInfo.get(newSongId) : null);
     _waveformRequestAttempts = 0;
     if (_waveformRequestTimer) {
       clearTimeout(_waveformRequestTimer);
@@ -967,7 +1065,7 @@ function setupWaveformCanvas() {
   const container = waveformCanvas.parentElement;
   // The bar spans the container's content box, plus WAVE_PAD on each side
   // for the glow (see WAVE_PAD). Side padding and height come from the CSS
-  // (60 px / 36 px on the TV; tv.css makes both bigger on ELKO's 4K screen),
+  // (60 px / 36 px on the TV; tv.css makes both bigger on the TV PC's 4K screen),
   // so they're read here rather than hard-coded.
   const cs = getComputedStyle(container);
   const inner = container.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
@@ -1232,70 +1330,64 @@ function drawEVHWaveform(progress, w, h) {
 function drawDNAWaveform(progress, w, h) {
   const barCount = waveformData.length;
   const barWidth = w / barCount;
-  const playedBars = Math.floor(progress * barCount);
   const centerY = h / 2;
   const helixAmplitude = h * 0.45;
   const barH = h * 0.16;  // Constant strand thickness
   const frequency = 0.08;
+  // The lit part ends at the exact playhead, not at a whole bar (Nov 29,
+  // 2026): a book chapter is 10-20 min over 200 flat bars, so whole-bar
+  // steps moved the glow once every ~5 s and the scrubber looked stuck.
+  // Dim helix first, then the lit helix on top, clipped at the playhead.
+  const playX = Math.max(0, Math.min(1, progress || 0)) * w;
+  const litBars = Math.min(barCount, Math.ceil(playX / barWidth) + 1);
 
-  // Draw connecting rungs first (behind the strands) — yellow base pairs
-  waveformCtx.lineWidth = 3;
-  for (let i = 0; i < barCount; i += 5) {
-    const x = i * barWidth + barWidth / 2;
-    const phase = i * frequency + animFrame * 0.6;
-    const y1 = centerY + Math.sin(phase) * helixAmplitude * 0.6;
-    const y2 = centerY - Math.sin(phase) * helixAmplitude * 0.6;
-    if (i < playedBars) {
-      waveformCtx.shadowColor = '#ffd000';
-      waveformCtx.shadowBlur = 8;
-      waveformCtx.strokeStyle = 'rgba(255, 208, 0, 0.7)';
-    } else {
-      waveformCtx.shadowBlur = 0;
-      waveformCtx.strokeStyle = 'rgba(255, 208, 0, 0.12)';
+  function helix(from, to, lit) {
+    // Connecting rungs first (behind the strands) — yellow base pairs
+    waveformCtx.lineWidth = 3;
+    waveformCtx.shadowColor = '#ffd000';
+    waveformCtx.shadowBlur = lit ? 8 : 0;
+    waveformCtx.strokeStyle = lit ? 'rgba(255, 208, 0, 0.7)' : 'rgba(255, 208, 0, 0.12)';
+    for (let i = from - (from % 5); i < to; i += 5) {
+      const x = i * barWidth + barWidth / 2;
+      const phase = i * frequency + animFrame * 0.6;
+      const y1 = centerY + Math.sin(phase) * helixAmplitude * 0.6;
+      const y2 = centerY - Math.sin(phase) * helixAmplitude * 0.6;
+      waveformCtx.beginPath();
+      waveformCtx.moveTo(x, y1);
+      waveformCtx.lineTo(x, y2);
+      waveformCtx.stroke();
     }
-    waveformCtx.beginPath();
-    waveformCtx.moveTo(x, y1);
-    waveformCtx.lineTo(x, y2);
-    waveformCtx.stroke();
-  }
-  waveformCtx.shadowBlur = 0;
-
-  // Draw strands with constant-height bars
-  for (let i = 0; i < barCount; i++) {
-    const x = i * barWidth;
-    const phase = i * frequency + animFrame * 0.6;
+    // Strands with constant-height bars: blue #00a8ff on top, purple
+    // #a855f7 below. One colour at a time, so the glow is set once a pass.
     const gap = barWidth > 3 ? 1 : 0;
     const bw = Math.max(2, barWidth - gap);
-
-    // Strand 1 (top helix) — blue #00a8ff
-    const y1 = centerY + Math.sin(phase) * helixAmplitude * 0.6 - barH / 2;
-    if (i < playedBars) {
-      waveformCtx.shadowColor = '#00a8ff';
-      waveformCtx.shadowBlur = 6;
-      waveformCtx.fillStyle = '#00a8ff';
-    } else {
-      waveformCtx.shadowBlur = 0;
-      waveformCtx.fillStyle = 'rgba(0, 168, 255, 0.2)';
+    for (const [color, dim, sign] of [['#00a8ff', 'rgba(0, 168, 255, 0.2)', 1],
+                                      ['#a855f7', 'rgba(168, 85, 247, 0.2)', -1]]) {
+      waveformCtx.shadowColor = color;
+      waveformCtx.shadowBlur = lit ? 6 : 0;
+      waveformCtx.fillStyle = lit ? color : dim;
+      for (let i = from; i < to; i++) {
+        const phase = i * frequency + animFrame * 0.6;
+        const y = centerY + sign * Math.sin(phase) * helixAmplitude * 0.6 - barH / 2;
+        waveformCtx.fillRect(i * barWidth, y, bw, barH);
+      }
     }
-    waveformCtx.fillRect(x, y1, bw, barH);
-
-    // Strand 2 (bottom helix) — purple #a855f7
-    const y2 = centerY - Math.sin(phase) * helixAmplitude * 0.6 - barH / 2;
-    if (i < playedBars) {
-      waveformCtx.shadowColor = '#a855f7';
-      waveformCtx.shadowBlur = 6;
-      waveformCtx.fillStyle = '#a855f7';
-    } else {
-      waveformCtx.shadowBlur = 0;
-      waveformCtx.fillStyle = 'rgba(168, 85, 247, 0.2)';
-    }
-    waveformCtx.fillRect(x, y2, bw, barH);
+    waveformCtx.shadowBlur = 0;
   }
-  waveformCtx.shadowBlur = 0;
+
+  helix(0, barCount, false);
+  if (playX > 0) {
+    waveformCtx.save();
+    waveformCtx.beginPath();
+    waveformCtx.rect(-WAVE_PAD, 0, playX + WAVE_PAD, h);
+    waveformCtx.clip();
+    helix(0, litBars, true);
+    waveformCtx.restore();
+  }
 
   // Purple/blue glow on playhead
-  if (playedBars > 0 && playedBars < barCount) {
-    const glowX = playedBars * barWidth;
+  if (playX > 0 && playX < w) {
+    const glowX = playX;
     const gradient = waveformCtx.createRadialGradient(glowX, centerY, 0, glowX, centerY, 25);
     gradient.addColorStop(0, 'rgba(0, 168, 255, 0.5)');
     gradient.addColorStop(0.5, 'rgba(168, 85, 247, 0.3)');
@@ -1906,6 +1998,11 @@ function updateProgress() {
     return;
   }
 
+  if (duration > 0 && _spoken && _spoken.chapters && _spoken.chapters.length >= 2) {
+    _updateSpokenProgress(currentTime, duration);
+    return;
+  }
+
   if (duration > 0) {
     let progress = Math.min(currentTime / duration, 1);
     if (_sweepUntil) {
@@ -2111,7 +2208,7 @@ function currentStateForSenders() {
   return {
     playerState: playerManager.getPlayerState(),
     // The real clock, so a sender can tell "PLAYING" from actually playing
-    // (Nov 14, 2026: ELKO said PLAYING after a resume with no sound).
+    // (Nov 14, 2026: the TV PC said PLAYING after a resume with no sound).
     currentTime: playerManager.getCurrentTimeSec(),
     nowPlaying: info.contentId ? {
       songId: c.songId || null, title: m.title || null,
@@ -2439,7 +2536,7 @@ function _reportFrameRate() {
 // FPS_PROBE "sweep": run the scrubber fill across the whole bar every 2 s
 // for `seconds`, sparks riding the edge, and measure meanwhile. The normal
 // fill creeps a fraction of a pixel per frame and looks smooth at any rate;
-// this moves fast enough to show the real one (Matt, Oct 30).
+// this moves fast enough to show the real one (simpson1045, Oct 30).
 let _sweepStart = 0;
 let _sweepUntil = 0;
 function _scrubSweep(seconds) {
@@ -2607,6 +2704,7 @@ function showIdle() {
   drawWaveform(0);
   currentTimeEl.textContent = '0:00';
   totalTimeEl.textContent = '0:00';
+  _applySpoken(null);
 }
 
 // ─── Receiver Startup ─────────────────────────────────────────────

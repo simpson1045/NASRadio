@@ -310,9 +310,27 @@ class AppLogger {
   /// Ship queued log entries to the backend. Called from the periodic
   /// timer and, greedily, on any error-level entry. Safe to call at
   /// any time; a lock prevents concurrent ships from duplicating.
+  /// Upload what's queued now (a few tries if a ship is already running).
+  /// True once nothing is left unshipped.
+  Future<bool> shipNow() async {
+    for (var i = 0; i < 3; i++) {
+      await _shipToServer();
+      if (_unshipped.isEmpty) return true;
+      await Future.delayed(const Duration(seconds: 1));
+    }
+    return _unshipped.isEmpty;
+  }
+
+  // After a failed ship, wait 30 s, 1, 2, 4, then 5 min before trying again
+  // (errors included); one success resets it. The queue keeps everything.
+  DateTime? _shipRetryAfter;
+  int _shipFailures = 0;
+
   Future<void> _shipToServer() async {
     if (_shipInFlight || _unshipped.isEmpty) return;
+    if (_shipRetryAfter != null && DateTime.now().isBefore(_shipRetryAfter!)) return;
     _shipInFlight = true;
+    var shipped = false;
     // Take a snapshot of what we're shipping so new entries added
     // during the await don't get lost or double-counted.
     final batch = _unshipped.length > _shipBatchMax
@@ -323,25 +341,34 @@ class AppLogger {
         'device_name': _deviceName,
         'entries': batch.map((e) => e.toJson()).toList(),
       };
-      final response = await appHttpClient
-          .post(
-            Uri.parse('${ApiService.baseUrl}/logs/ingest'),
-            headers: {'Content-Type': 'application/json'},
-            body: json.encode(payload),
-          )
-          .timeout(const Duration(seconds: 10));
+      final response = await withDeadline(
+          const Duration(seconds: 15),
+          () => appHttpClient.post(
+                Uri.parse('${ApiService.baseUrl}/logs/ingest'),
+                headers: {'Content-Type': 'application/json'},
+                body: json.encode(payload),
+              ));
       if (response.statusCode == 200) {
         // Success — remove the shipped batch from the queue. Using
         // removeRange so any entries added during the await stay in
         // the queue for the next ship.
         _unshipped.removeRange(0, batch.length);
+        shipped = true;
       }
     } catch (_) {
-      // Network error — leave the queue alone, next tick will retry.
+      // Network error — leave the queue alone, the backoff retries.
       // We deliberately don't log this since logging the failure would
       // create a feedback loop of log-shipping-failures.
     } finally {
       _shipInFlight = false;
+      if (shipped) {
+        _shipFailures = 0;
+        _shipRetryAfter = null;
+      } else {
+        _shipFailures++;
+        final secs = (30 * (1 << (_shipFailures - 1).clamp(0, 4))).clamp(30, 300);
+        _shipRetryAfter = DateTime.now().add(Duration(seconds: secs));
+      }
     }
   }
 }

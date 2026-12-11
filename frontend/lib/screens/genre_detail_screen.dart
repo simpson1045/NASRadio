@@ -1,3 +1,4 @@
+import '../services/auth_http_client.dart';
 import '../utils/balanced_shuffle.dart';
 import 'package:flutter/material.dart';
 import 'dart:io' show Platform;
@@ -27,7 +28,7 @@ class GenreDetailScreen extends StatefulWidget {
   State<GenreDetailScreen> createState() => _GenreDetailScreenState();
 }
 
-class _GenreDetailScreenState extends State<GenreDetailScreen> {
+class _GenreDetailScreenState extends State<GenreDetailScreen> with RequestScopeMixin {
   final ApiService _apiService = ApiService();
   List<Song> _songs = [];
   bool _isLoading = true;
@@ -59,7 +60,7 @@ class _GenreDetailScreenState extends State<GenreDetailScreen> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
-    _loadSongs();
+    scoped(_loadSongs);
   }
 
   @override
@@ -255,7 +256,7 @@ class _GenreDetailScreenState extends State<GenreDetailScreen> {
                     leading: ClipRRect(
                       borderRadius: BorderRadius.circular(4),
                       child: CachedNetworkImage(
-                        imageUrl: _apiService.getArtworkUrl(song.albumId),
+                        imageUrl: _apiService.getArtworkUrl(song.albumId, fit: 220),
                         width: _isMobile ? 45 : 50,
                         height: _isMobile ? 45 : 50,
                         fit: BoxFit.cover,
@@ -298,6 +299,7 @@ class _GenreDetailScreenState extends State<GenreDetailScreen> {
                         ? MusicContextMenu(
                             itemType: 'song',
                             itemId: song.id,
+                            song: song,
                             itemName: song.title,
                             audioPlayerService: widget.audioPlayerService,
                           )
@@ -308,6 +310,7 @@ class _GenreDetailScreenState extends State<GenreDetailScreen> {
                               MusicContextMenu(
                                 itemType: 'song',
                                 itemId: song.id,
+                                song: song,
                                 itemName: song.title,
                                 audioPlayerService: widget.audioPlayerService,
                               ),

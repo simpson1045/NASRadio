@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>NASRadio</title>
-  <link rel="stylesheet" href="/cast/receiver.css?v=26">
+  <link rel="stylesheet" href="/cast/receiver.css?v=27">
 </head>
 <body>
   <!-- Background layers -->
@@ -61,11 +61,16 @@
 
   <!-- Waveform progress bar (bottom of screen, visible in both views) -->
   <div id="waveform-container">
+    <div id="chapter-line" class="spoken-only"></div>
     <canvas id="waveform-canvas"></canvas>
     <div id="time-display">
       <span id="current-time">0:00</span>
       <span id="live-pill" class="hidden"><span id="live-dot"></span>LIVE</span>
       <span id="total-time">0:00</span>
+    </div>
+    <div id="book-progress" class="spoken-only">
+      <div id="book-bar"><div id="book-bar-fill"></div></div>
+      <div id="book-times"><span id="book-elapsed"></span><span id="book-left"></span></div>
     </div>
   </div>
 
@@ -137,6 +142,6 @@
 
   <!-- CAF Receiver SDK -->
   <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
-  <script src="/cast/receiver.js?v=50"></script>
+  <script src="/cast/receiver.js?v=54"></script>
 </body>
 </html>

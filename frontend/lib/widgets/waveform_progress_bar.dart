@@ -67,7 +67,7 @@ class _WaveformProgressBarState extends State<WaveformProgressBar>
   // No progress clock here any more. Until Nov 9 a 24 h AnimationController
   // repeated forever on desktop from the moment the bar appeared, playing or
   // paused, but _smoothPosition is capped at widget.position, so all it did
-  // was repaint the same picture 60 times a second (FRAMEWORK: ~17% GPU plus
+  // was repaint the same picture 60 times a second (the laptop: ~17% GPU plus
   // the compositor, running hot, whole-machine freezes). The parent hands in
   // a new position every frame while playing; that is what moves the bar.
 

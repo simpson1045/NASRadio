@@ -5,7 +5,7 @@ import 'dart:io' show Platform, HttpDate, File;
 import 'package:path_provider/path_provider.dart'
     show getApplicationSupportDirectory;
 import 'stall_watch.dart';
-import 'auth_http_client.dart' show appHttpClient;
+import 'auth_http_client.dart' show appHttpClient, withDeadline;
 import 'auth_service.dart' show AuthService;
 import 'app_logger.dart';
 import 'dart:math' show pi, cos, sin, pow, min, log, ln10;
@@ -20,6 +20,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../models/song.dart';
 import '../models/rss_feed.dart';
+import '../models/song_chapter.dart';
 import 'api_service.dart';
 import 'app_visibility.dart';
 import 'cast_service.dart';
@@ -29,6 +30,7 @@ import 'package:flutter/foundation.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:audio_session/audio_session.dart';
 import 'offline_service.dart';
+import 'tv_mode_service.dart';
 
 enum RepeatMode { off, one, all }
 
@@ -52,7 +54,30 @@ class AudioPlayerService extends ChangeNotifier {
 
   // Device sync service for multi-device support
   dynamic _syncService;
-  set syncService(dynamic service) => _syncService = service;
+  set syncService(dynamic service) {
+    _syncService = service;
+    try {
+      service.addListener(_onSyncStateChanged);
+    } catch (_) {}
+  }
+
+  /// While remote-controlling, the other device's ~1 Hz state pushes ARE our
+  /// state (isPlaying, position, currentSong... read through to it), so tell
+  /// our listeners. Without this the play/pause button on Now Playing and the
+  /// mini player froze, and the controlled song's chapters never loaded
+  /// (Nov 24, 2026). One more notify when control ends, to snap back.
+  bool _wasControlling = false;
+  void _onSyncStateChanged() {
+    final c = isControlling;
+    if (c || c != _wasControlling) {
+      _wasControlling = c;
+      notifyListeners();
+    }
+  }
+
+  /// The device we're remote-controlling (null when we aren't).
+  String? get controlledDeviceName =>
+      isControlling ? (_syncService.targetDeviceName as String?) : null;
 
   /// True while this device is remote-controlling another instance. When set,
   /// the state getters below mirror the TARGET (so the real Now Playing screen
@@ -87,7 +112,40 @@ class AudioPlayerService extends ChangeNotifier {
   int _castEdgeIndex = 0;
   Duration _castEdgePosition = Duration.zero;
 
+  // The phone's OWN cast: the receiver song we last saw, and how far it got.
+  int? _castRxSong;
+  Duration _castRxPos = Duration.zero;
+  Duration _castRxDur = Duration.zero;
+
+  /// CastService.onReceiverSongChanged: the TV moved to another song by
+  /// itself (UP_NEXT self-advance). On a cast THIS phone owns, nothing else
+  /// reports those plays, so they never reached play_history (Dec 3, 2026:
+  /// only the first song of a phone cast and manual skips were counted).
+  /// Joined / headless casts are the server's to record (cast_sender.py).
+  void onOwnCastSongChanged(int songId) {
+    final prev = _castRxSong;
+    _castRxSong = songId;
+    final cs = _castService;
+    if (cs == null || !isCasting || cs.joinedExisting || cs.receiverHeadless) return;
+    if (prev != null && prev > 0 && prev != songId && _castRxDur > Duration.zero) {
+      final pct = _castRxPos >= _castRxDur - const Duration(seconds: 15)
+          ? 100
+          : (100 * _castRxPos.inMilliseconds / _castRxDur.inMilliseconds)
+              .round()
+              .clamp(0, 100);
+      _apiService.trackComplete(prev, pct).ignore();
+    }
+    _castRxPos = Duration.zero;
+    _castRxDur = Duration.zero;
+    if (songId > 0) _apiService.trackPlay(songId).ignore();
+  }
+
   void _onCastStateChanged() {
+    // How far the receiver's current song got (for onOwnCastSongChanged).
+    if (isCasting && _castService!.receiverSongId == _castRxSong) {
+      _castRxPos = _castService!.position;
+      _castRxDur = _castService!.duration;
+    }
     // Joined someone else's cast: park the phone's own queue + position
     // FIRST (before the position sync below overwrites _position with the
     // TV's), so every way out of the cast can hand it back.
@@ -458,7 +516,7 @@ class AudioPlayerService extends ChangeNotifier {
     if (playing == _isPlayingValue) return;
     _isPlayingValue = playing;
     // Windows desktop only: hold the system + display awake while audio is
-    // actually playing (ELKO box was sleeping mid-song); release on pause/stop.
+    // actually playing (the TV PC box was sleeping mid-song); release on pause/stop.
     // WindowsWakelock no-ops on other platforms, but skip the call entirely
     // on mobile to avoid the needless FFI resolve.
     if (Platform.isWindows) {
@@ -485,6 +543,13 @@ class AudioPlayerService extends ChangeNotifier {
   bool _didApplyOutroAdvance = false;
   Timer? _podcastProgressTimer;
   bool get isPlayingPodcast => _currentEpisodeId != null;
+  // currentSong, not _currentSong: while remote-controlling, the book is on
+  // the OTHER device.
+  bool get isPlayingAudiobook => currentSong?.isAudiobook ?? false;
+
+  /// Podcast or audiobook on: skip 10/30 + chapters instead of
+  /// shuffle/repeat, no waveform, no favorite / Not now.
+  bool get isPlayingSpokenWord => isPlayingPodcast || isPlayingAudiobook;
   int? get currentEpisodeId => _currentEpisodeId;
   String? get podcastTitle => _podcastTitle;
   String? get podcastEpisodeTitle => _podcastEpisodeTitle;
@@ -592,6 +657,11 @@ class AudioPlayerService extends ChangeNotifier {
 
   // Playback speed
   double _playbackSpeed = 1.0;
+  // Audiobooks keep their own speed: 1.25x for a book must not speed up the
+  // music that plays next (and vice versa).
+  double _musicSpeed = 1.0;
+  double _bookSpeed = 1.0;
+  DateTime _lastBookSave = DateTime.fromMillisecondsSinceEpoch(0);
 
   // Pitch correction (false = vinyl mode where pitch changes with speed)
   bool _pitchCorrectionEnabled = true;
@@ -620,7 +690,7 @@ class AudioPlayerService extends ChangeNotifier {
   static const _kHeldPrefs = 'held_song_ids';
   bool isHeld(int songId) => _held.contains(songId);
 
-  // Repeat once (Matt, Nov 9): a one-shot on top of the repeat mode. The
+  // Repeat once (simpson1045, Nov 9): a one-shot on top of the repeat mode. The
   // armed song plays one more time, then whatever mode you had (Repeat All,
   // Off...) carries on. Cleared when the replay starts, on Next, or once a
   // different song is current.
@@ -784,7 +854,8 @@ class AudioPlayerService extends ChangeNotifier {
     return _position;
   }
   bool get isPlaying => isControlling ? _syncService.targetIsPlaying : _isPlaying;
-  bool get isBuffering => _isBuffering;
+  bool get isBuffering =>
+      isControlling ? (_syncService.targetIsBuffering as bool) : _isBuffering;
   bool get isShuffled => isControlling ? _syncService.targetIsShuffled : _isShuffled;
   RepeatMode get repeatMode =>
       isControlling ? _syncService.targetRepeatMode : _repeatMode;
@@ -799,12 +870,15 @@ class AudioPlayerService extends ChangeNotifier {
   }
   Duration get sleepTimeRemaining => _sleepTimeRemaining;
   bool get isSleepTimerActive => _sleepTimer != null;
-  Duration? get loopPointA => _loopPointA;
-  Duration? get loopPointB => _loopPointB;
+  Duration? get loopPointA =>
+      isControlling ? (_syncService.targetLoopA as Duration?) : _loopPointA;
+  Duration? get loopPointB =>
+      isControlling ? (_syncService.targetLoopB as Duration?) : _loopPointB;
   bool get isLoopActive => _loopPointA != null && _loopPointB != null;
   bool get crossfadeEnabled => _crossfadeEnabled;
   Duration get crossfadeDuration => _crossfadeDuration;
-  double get playbackSpeed => _playbackSpeed;
+  double get playbackSpeed =>
+      isControlling ? (_syncService.targetSpeed as double? ?? 1.0) : _playbackSpeed;
   bool get replayGainEnabled => _replayGainEnabled;
   double get targetLufs => _targetLufs;
   String get replayGainPreset => replayGainPresets.entries
@@ -821,6 +895,8 @@ class AudioPlayerService extends ChangeNotifier {
   String? get sourceName => _sourceName;
 
   String? get playingFromDisplay {
+    // Remote-controlling: say what the OTHER device is playing from.
+    if (isControlling) return _syncService.targetSourceName;
     if (isPlayingPodcast) return _podcastTitle;
     if (_sourceName != null) return _sourceName;
     if (_sourceType == 'favorites') return 'Favorites';
@@ -934,7 +1010,7 @@ class AudioPlayerService extends ChangeNotifier {
 
       // Throttle position-only UI updates on every platform. Desktop used to
       // notify on every media_kit position event (dozens/s), redrawing every
-      // listener even while minimized (~7% GPU on FRAMEWORK after the ticker
+      // listener even while minimized (~7% GPU on the laptop after the ticker
       // fix). Smooth bars interpolate on their own between notifications;
       // 1/s is plenty while nobody can see the app.
       final now = DateTime.now();
@@ -974,10 +1050,14 @@ class AudioPlayerService extends ChangeNotifier {
 
     // ---- playing -----------------------------------------------------
     _engineSubs.add(deck.playingStream.listen((playing) {
+      // You pressed pause while the song was still opening: the engine's
+      // "playing" from finishing the open is not a reason to show play.
+      if (playing && _userWantsPause) return;
       if (playing == _isPlaying) return;
       // Ignore the brief "false" the engine emits during a track transition
       // (skip/next reloads slot 0). Gapless rolls never stop playback.
-      if (!playing) {
+      // A pause YOU asked for is never transition noise.
+      if (!playing && !_userWantsPause) {
         if (_isCrossfading) return;
         final msSinceChange =
             DateTime.now().difference(_lastSongChangeTime).inMilliseconds;
@@ -985,6 +1065,9 @@ class AudioPlayerService extends ChangeNotifier {
       }
       if (playing) _pausedBySystem = false;
       _isPlaying = playing;
+      // Paused from anywhere (screen, notification, car, keys): save the
+      // book's spot right away.
+      if (!playing && isPlayingAudiobook) _saveBookProgress(force: true);
       notifyListeners();
     }));
 
@@ -1057,6 +1140,13 @@ class AudioPlayerService extends ChangeNotifier {
         _advanceToNextPodcastEpisode();
         return;
       }
+      if (isPlayingAudiobook) {
+        // The end of a book: never repeat it, nothing plays after it.
+        _saveBookProgress(force: true, finished: true);
+        _isPlaying = false;
+        notifyListeners();
+        return;
+      }
       if (_repeatMode == RepeatMode.one) {
         deck.seek(Duration.zero);
         deck.play();
@@ -1093,6 +1183,7 @@ class AudioPlayerService extends ChangeNotifier {
         return;
       }
       if (_isCrossfading) return;
+      if (_waitingForServer) return; // held until the server answers again
       final errorStr = error.toLowerCase();
       final retryable = errorStr.contains('tcp') ||
           errorStr.contains('ffurl') ||
@@ -1146,11 +1237,13 @@ class AudioPlayerService extends ChangeNotifier {
         _isRetrying = false;
       } else if (_streamRetryCount >= _maxStreamRetries &&
           _currentIndex < _queue.length - 1) {
-        AppLogger.instance.warning(
-          '[player.stream-retry] exhausted — skipping: ${_currentSong?.title}',
-        );
         _streamRetryCount = 0;
-        next();
+        if (await _songIsTheProblem('stream failed $_maxStreamRetries times')) {
+          AppLogger.instance.warning(
+            '[player.stream-retry] exhausted — skipping: ${_currentSong?.title}',
+          );
+          next();
+        }
       }
     }));
 
@@ -1174,6 +1267,7 @@ class AudioPlayerService extends ChangeNotifier {
     if (_isCrossfading) return;
     if (_isHandlingStall) return;
     if (_isRetrying) return;
+    if (_waitingForServer) return;
     if (isCasting) return;
     if (isPlayingPodcast) return; // podcast advance handled in onCompleted
     if (_queue.isEmpty || _currentSong == null) return;
@@ -1195,9 +1289,170 @@ class AudioPlayerService extends ChangeNotifier {
       'pos=${_position.inSeconds}s dur=${_duration.inSeconds}s '
       'isPlaying=$_isPlaying isBuffering=$_isBuffering',
     );
-    next().whenComplete(() {
+    if (isPlayingAudiobook) {
+      // A book has no "next": reload it at the same spot. Reloading (not
+      // just seeking) picks up the phone's downloaded copy if there is one,
+      // so a dead zone switches to it instead of going silent.
+      _playCurrentIndex(autoPlay: true, startPosition: _position)
+          .whenComplete(() {
+        _isHandlingStall = false;
+      });
+      return;
+    }
+    _songIsTheProblem('stalled ${threshold.inSeconds}s').then((songsFault) async {
+      if (songsFault) await next();
+    }).whenComplete(() {
       _isHandlingStall = false;
     });
+  }
+
+  // ---- server down: hold the song instead of skipping the queue ----------
+  // Dec 3, 2026: the NAS froze for 15 minutes; every song failed to open,
+  // retried 3x, skipped, and the player walked the whole queue ("playing
+  // roulette"), adding a playback save + prefetch per skip. Now a failure
+  // first asks whether the SERVER answers. If not, the song is held and
+  // paused, and playback picks back up on its own once the server returns.
+  bool _waitingForServer = false;
+  bool _resumeAfterServer = false;
+  Duration _serverWaitPosition = Duration.zero;
+  int _serverWaitTries = 0;
+  Timer? _serverWaitTimer;
+  bool _pausingForServer = false;
+
+  // The user's own pause, kept apart from the engine's transient reports
+  // (see togglePlayPause and the playingStream listener).
+  bool _userWantsPause = false;
+  bool _loadingCurrent = false;
+  int _loadGen = 0;
+
+  /// True while playback is held because the server can't be reached.
+  bool get waitingForServer => _waitingForServer;
+
+  /// Before skipping a song that won't play: true = the server answers, so
+  /// it's this song (skip it); false = the server is unreachable, playback
+  /// is now held and will resume by itself.
+  Future<bool> _songIsTheProblem(String why) async {
+    final song = _currentSong;
+    if (song == null || OfflineService.instance.localFileFor(song) != null) {
+      return true; // a downloaded file doesn't need the server
+    }
+    if (await _apiService.checkServerHealth()) return true;
+    _enterServerWait(why);
+    return false;
+  }
+
+  void _enterServerWait(String why) {
+    if (_waitingForServer) return;
+    _waitingForServer = true;
+    // A failed stream has usually stopped the engine already, so "was it
+    // playing" is unreliable: resume unless the system had paused it.
+    _resumeAfterServer = !_pausedBySystem;
+    _serverWaitPosition = _position;
+    _serverWaitTries = 0;
+    AppLogger.instance.warning(
+        '[player.server-wait] server unreachable ($why): holding '
+        '"${_currentSong?.title}" at ${_formatDuration(_position)} instead of skipping');
+    // pauseExplicit -> togglePlayPause runs synchronously up to its first
+    // await; the flag keeps that pause from cancelling this very wait.
+    _pausingForServer = true;
+    final pausing = pauseExplicit();
+    _pausingForServer = false;
+    unawaited(pausing);
+    _scheduleServerCheck();
+    notifyListeners();
+  }
+
+  void _scheduleServerCheck() {
+    _serverWaitTimer?.cancel();
+    const steps = [5, 10, 15, 30];
+    final secs = steps[_serverWaitTries.clamp(0, steps.length - 1)];
+    _serverWaitTimer = Timer(Duration(seconds: secs), () async {
+      if (!_waitingForServer) return;
+      _serverWaitTries++;
+      if (!await _apiService.checkServerHealth()) {
+        if (_waitingForServer) _scheduleServerCheck();
+        return;
+      }
+      if (!_waitingForServer) return;
+      final resume = _resumeAfterServer;
+      final at = _serverWaitPosition;
+      _cancelServerWait();
+      AppLogger.instance.info('[player.server-wait] server is back: '
+          '${resume ? 'resuming' : 'reloading'} "${_currentSong?.title}" at ${_formatDuration(at)}');
+      _streamRetryCount = 0;
+      await _playCurrentIndex(autoPlay: resume, startPosition: at);
+    });
+  }
+
+  // ---- queued songs keep up with renames ------------------------------
+  // The queue holds its own copy of each song (title, artist, album name)
+  // from when it was queued, so a rename never reached Now Playing or the
+  // mini player (Dec 7, 2026: "Sports ... [2CD]" stayed after simpson1045 renamed
+  // the album).
+
+  Song _withJson(Song s, Map<String, dynamic> patch) =>
+      Song.fromJson({...s.toJson(), ...patch});
+
+  /// Replace every queued copy of song(s) matching [test] with [update].
+  bool _patchQueue(bool Function(Song) test, Song Function(Song) update) {
+    var changed = false;
+    for (final list in [_queue, _originalQueue]) {
+      for (var i = 0; i < list.length; i++) {
+        if (test(list[i])) {
+          list[i] = update(list[i]);
+          changed = true;
+        }
+      }
+    }
+    final cur = _currentSong;
+    if (cur != null && test(cur)) {
+      _currentSong = update(cur);
+      changed = true;
+    }
+    return changed;
+  }
+
+  /// An album was renamed (the album menu): update its songs in the queue.
+  void albumRenamed(int albumId, String newTitle) {
+    if (_patchQueue((s) => s.albumId == albumId && s.albumTitle != newTitle,
+        (s) => _withJson(s, {'album_title': newTitle}))) {
+      notifyListeners();
+      unawaited(savePlaybackState());
+    }
+  }
+
+  /// When a song starts, re-read its title / artist / album from the server
+  /// and update the queue if anything changed elsewhere (another device,
+  /// a cleanup). One small request per song; library songs only.
+  Future<void> _refreshSongDetails(Song song) async {
+    if (song.id <= 0 || song.isStation || song.isPodcast || song.isAudiobook) return;
+    try {
+      final fresh = await _apiService.getSongById(song.id);
+      if (fresh.title == song.title &&
+          fresh.albumTitle == song.albumTitle &&
+          fresh.artistName == song.artistName) {
+        return;
+      }
+      final patch = {
+        'title': fresh.title,
+        'album_title': fresh.albumTitle,
+        'artist_name': fresh.artistName,
+      };
+      if (_patchQueue((s) => s.id == song.id, (s) => _withJson(s, patch))) {
+        notifyListeners();
+      }
+    } catch (_) {
+      // Best effort: the queued copy is still playable as it is.
+    }
+  }
+
+  /// Any explicit play/skip by the user ends the wait.
+  void _cancelServerWait() {
+    if (!_waitingForServer) return;
+    _waitingForServer = false;
+    _serverWaitTimer?.cancel();
+    _serverWaitTimer = null;
+    notifyListeners();
   }
 
   /// Compute which queue index should occupy the lookahead (slot 1), given
@@ -1298,7 +1553,7 @@ class AudioPlayerService extends ChangeNotifier {
   /// queue says comes next. Avoids redundant setNext when already loaded.
   Future<void> _refreshLookahead() async {
     if (_deckAEngine == null) return; // not yet wired
-    if (isPlayingPodcast || _queue.isEmpty) {
+    if (isPlayingPodcast || isPlayingAudiobook || _queue.isEmpty) {
       _lookaheadIndex = null;
       await _active.setNext(null);
       return;
@@ -1328,22 +1583,38 @@ class AudioPlayerService extends ChangeNotifier {
     if (_queue.isEmpty || _currentIndex < 0 || _currentIndex >= _queue.length) {
       return;
     }
+    // Every explicit play: never load over a running crossfade.
+    _cancelCrossfade();
+    _cancelServerWait();
     final song = _queue[_currentIndex];
     _currentSong = song;
     _position = startPosition;
     _lastSongChangeTime = DateTime.now();
     _crossfadeTriggered = false;
+    _applySpeedFor(song);
     if (song.duration > 0) {
       _duration = Duration(seconds: song.duration);
     }
     _streamRetryCount = 0;
     _apiService.trackPlay(song.id).ignore();
+    unawaited(_refreshSongDetails(song)); // renames since it was queued
+    if (autoPlay) _userWantsPause = false; // a new play starts un-paused
+    final loadGen = ++_loadGen;
+    _loadingCurrent = true;
     try {
       await _active.loadCurrent(
         _engineItemFor(song),
         startPosition: startPosition,
         autoPlay: autoPlay,
       );
+      if (loadGen == _loadGen) _loadingCurrent = false;
+      // Paused while it was opening: the open may have started it anyway.
+      if (autoPlay && _userWantsPause && loadGen == _loadGen) {
+        AppLogger.instance.info('[player] pause pressed during load: re-applying it');
+        await _active.pause();
+        _isPlaying = false;
+        notifyListeners();
+      }
       _hasLoadedCurrent = true;
       _applyVolume();
       await _refreshLookahead();
@@ -1362,6 +1633,8 @@ class AudioPlayerService extends ChangeNotifier {
       }
     } catch (e) {
       AppLogger.instance.error('[player] _playCurrentIndex loadCurrent failed: $e');
+    } finally {
+      if (loadGen == _loadGen) _loadingCurrent = false;
     }
   }
 
@@ -1373,6 +1646,7 @@ class AudioPlayerService extends ChangeNotifier {
     int? sourceId,
     String? sourceName,
   }) {
+    if (isPlayingAudiobook) _saveBookProgress(force: true);
     _cancelCrossfade(); // Cancel any in-progress crossfade
     _crossfadeTriggered = false;
 
@@ -1422,7 +1696,8 @@ class AudioPlayerService extends ChangeNotifier {
 
     // App-driven 2-slot engine: load current, pre-buffer next. No platform
     // branch, no full-playlist dump, no _isInitializingPlayer gymnastics.
-    print('🎵 Queue set (${songs.length} songs) → "${_currentSong!.title}" @ $startIndex');
+    AppLogger.instance.info('[queue.set] ${songs.length} songs from $sourceType '
+        '"${sourceName ?? ''}" -> "${_currentSong!.title}" @ $startIndex');
     _playCurrentIndex(autoPlay: true);
     _prefetchNextSong();
 
@@ -1431,8 +1706,99 @@ class AudioPlayerService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Play an audiobook from [from] (default: where this user left off). A
+  /// book is its own one-item queue: nothing plays after it and repeat never
+  /// loops it. Progress goes to /api/audiobooks/<id>/progress (per user).
+  Future<void> playAudiobook(Song book, {Duration? from}) async {
+    // Remote-controlling another device (phone -> the TV PC): start the book
+    // THERE, like play/pause and skip already do.
+    if (isControlling) {
+      _syncService.sendRemoteCommand('play_audiobook', args: {
+        'song': book.toJson(),
+        if (from != null) 'from_ms': from.inMilliseconds,
+      });
+      return;
+    }
+    if (isPlayingAudiobook) await _saveBookProgress(force: true);
+    _clearPodcastMode();
+    _stopStationMetaPolling();
+    _cancelCrossfade();
+    _crossfadeTriggered = false;
+    var start = from ?? Duration(seconds: book.playedPosition);
+    // A finished book (or one parked at the very end) plays from the top.
+    if (from == null && book.isCompleted) start = Duration.zero;
+    if (book.duration > 0 && start.inSeconds >= book.duration - 5) {
+      start = Duration.zero;
+    }
+    _queue = [book];
+    _originalQueue = [book];
+    _currentIndex = 0;
+    _lastPlaylistIndex = 0;
+    _isShuffled = false;
+    _sourceType = 'audiobook';
+    _sourceId = book.id;
+    _sourceName = 'Audiobooks';
+    _lastBookSave = DateTime.now();
+    AppLogger.instance.info(
+        '📚 [book] play "${book.title}" (${book.id}) from ${start.inSeconds}s');
+    if (isCasting) {
+      _currentSong = book;
+      _position = start;
+      _lastSongChangeTime = DateTime.now();
+      if (book.duration > 0) _duration = Duration(seconds: book.duration);
+      _isPlaying = true;
+      _castService!.loadAndPlay(book, quality: _streamQuality, startPosition: start);
+    } else {
+      await _playCurrentIndex(autoPlay: true, startPosition: start);
+    }
+    _startSaveTimer();
+    savePlaybackState();
+    notifyListeners();
+  }
+
+  /// The phone's copy of [songId] just finished downloading. If that book is
+  /// loaded and paused, switch to the local file now (no audible change);
+  /// while it plays it keeps streaming until the next reload (a dead zone,
+  /// a resume, the next start), which then picks the local file.
+  void offlineBookReady(int songId) {
+    if (!isPlayingAudiobook || _currentSong?.id != songId) return;
+    if (isCasting || isControlling || _isPlaying) return;
+    _playCurrentIndex(autoPlay: false, startPosition: _position);
+  }
+
+  /// Save where this user is in the playing audiobook. Throttled to every
+  /// 10 s unless [force] (pause, switching away, closing, the end).
+  Future<void> _saveBookProgress({bool force = false, bool finished = false}) async {
+    final song = _currentSong;
+    if (song == null || !song.isAudiobook || isControlling) return;
+    final now = DateTime.now();
+    if (!force && now.difference(_lastBookSave) < const Duration(seconds: 10)) {
+      return;
+    }
+    // Still opening at 0: don't overwrite the saved spot with the start.
+    if (!finished && _position == Duration.zero) return;
+    _lastBookSave = now;
+    try {
+      await _apiService.saveAudiobookProgress(
+          song.id, finished ? song.duration : _position.inSeconds,
+          finished: finished ? true : null);
+    } catch (e) {
+      AppLogger.instance.warning('📚 [book] progress save failed: $e');
+    }
+  }
+
+  /// Books and music keep separate speeds; switch when the kind changes.
+  void _applySpeedFor(Song song) {
+    final want = song.isAudiobook ? _bookSpeed : _musicSpeed;
+    if ((want - _playbackSpeed).abs() < 0.001) return;
+    _playbackSpeed = want;
+    _active.setSpeed(want).catchError((_) {});
+  }
+
   // Play a song — loads full album as queue, starting at this track
   Future<void> playSong(Song song) async {
+    if (song.isAudiobook) return playAudiobook(song);
+    if (isPlayingAudiobook) _saveBookProgress(force: true);
     // Switching to real music — release podcast mode so the playlist
     // listener and gapless advance aren't blocked, and the podcast
     // progress timer stops firing for a now-defunct episode.
@@ -1558,8 +1924,14 @@ class AudioPlayerService extends ChangeNotifier {
 
   // Play/Pause toggle
   Future<void> togglePlayPause() async {
+    if (!_pausingForServer) _cancelServerWait(); // the user's call now
     if (isControlling) {
       _syncService.sendRemoteCommand('toggle_play_pause');
+      return;
+    }
+    // the TV PC's TV screen is showing a cast: the buttons are the cast's.
+    if (TvModeService.instance.isActive) {
+      await TvModeService.instance.handleCommand('toggle_play_pause', const {});
       return;
     }
     // Chromecast: delegate play/pause
@@ -1629,12 +2001,23 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
 
-    // Normal toggle.
-    if (_active.playing) {
+    // Normal toggle. The press itself sets our state: the engine's own
+    // "paused" report is ignored for 1.5 s after a song change (transition
+    // noise), so a pause right after a skip was lost. The music stopped but
+    // the app still showed playing, and the stall watchdog then skipped the
+    // song (Dec 9). While the song is still opening, the engine's state
+    // isn't meaningful yet, so go by what the screen shows.
+    final playingNow = _loadingCurrent ? _isPlaying : _active.playing;
+    if (playingNow) {
+      _userWantsPause = true;
       await _active.pause();
+      _isPlaying = false;
     } else {
+      _userWantsPause = false;
       await _active.play();
+      _isPlaying = true;
     }
+    notifyListeners();
 
     if (!_isPlaying) {
       _cancelCrossfade(); // Cancel crossfade on pause
@@ -1684,7 +2067,21 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   // Seek to position
+  /// Jump [by] from the current spot, kept inside the item.
+  Future<void> skipBy(Duration by) async {
+    var to = _position + by;
+    if (to < Duration.zero) to = Duration.zero;
+    final end = _duration;
+    if (end > Duration.zero && to > end - const Duration(seconds: 1)) {
+      to = end - const Duration(seconds: 1);
+    }
+    await seek(to);
+  }
+
   Future<void> seek(Duration position, {bool? autoplay}) async {
+    if (_currentEpisodeId != null && !isControlling) {
+      _anchorPodcast(_currentEpisodeId, position.inSeconds);
+    }
     if (isControlling) {
       _syncService.sendRemoteCommand('seek',
           args: {'position_ms': position.inMilliseconds});
@@ -1731,6 +2128,11 @@ class AudioPlayerService extends ChangeNotifier {
     int introSkipSeconds = 0,
     int outroSkipSeconds = 0,
   }) async {
+    // A crossfade still running would finish on its own over this load and
+    // promote an index of the NEW queue (Nov 25, 2026: tapping ASOT during
+    // a song's fade-out played the old song, showed Episode 1250, and left
+    // the scrubber watching the wrong deck).
+    _cancelCrossfade();
     // Clear previous podcast timer
     _stopPodcastProgressTimer();
 
@@ -1816,6 +2218,7 @@ class AudioPlayerService extends ChangeNotifier {
       _position = startPosition > 0
           ? Duration(seconds: startPosition)
           : Duration.zero;
+      _anchorPodcast(episode.id, startPosition > 0 ? startPosition : 0);
       _isBuffering = true;
       notifyListeners();
 
@@ -1921,10 +2324,20 @@ class AudioPlayerService extends ChangeNotifier {
       _stationMetaTimer = null;
       return;
     }
+    // Paused: nobody's listening, skip the tick (it polled every 15 s
+    // paused). One poll at a time, aborted after 10 s, so a frozen server
+    // can't collect a pile of them (Dec 3, 2026). The first poll after a
+    // station starts still goes out (_startStationMetaPolling).
+    if (_stationPollInFlight) return;
+    if (_stationMetaTimer != null && !isPlaying && !isCasting) return;
     // The app negates station DB ids to build synthetic Song ids, so the
     // real station id is -song.id.
     final stationId = -song.id;
-    _apiService.getStationNowPlaying(stationId).then((data) {
+    _stationPollInFlight = true;
+    withDeadline(const Duration(seconds: 10),
+            () => _apiService.getStationNowPlaying(stationId))
+        .whenComplete(() => _stationPollInFlight = false)
+        .then((data) {
       if (_currentSong?.isStation != true) return; // switched away mid-request
       String? clean(dynamic v) {
         final s = (v as String?)?.trim();
@@ -1950,6 +2363,8 @@ class AudioPlayerService extends ChangeNotifier {
       }
     }).catchError((_) {}); // best-effort; a failed tick keeps the last track
   }
+
+  bool _stationPollInFlight = false;
 
   void _stopStationMetaPolling() {
     _stationMetaTimer?.cancel();
@@ -2062,6 +2477,21 @@ class AudioPlayerService extends ChangeNotifier {
   /// scattered across resume, restore, advance, and initial play paths —
   /// all near-identical. Extracted here so the outro logic only has to
   /// live in one place.
+  // Where the playing episode's position is KNOWN to have been, and when:
+  // set on a fresh play, a queue advance and a seek. A save whose position
+  // is further ahead than playback could have got since then (at 2x speed,
+  // plus slack) came from another item and is refused. Nov 25, 2026: a
+  // song's 208 s bled into ASOT 1304 (never played) during a crossfade.
+  int? _podAnchorEp;
+  int _podAnchorPos = 0;
+  DateTime _podAnchorAt = DateTime.now();
+
+  void _anchorPodcast(int? episodeId, int positionSec) {
+    _podAnchorEp = episodeId;
+    _podAnchorPos = positionSec;
+    _podAnchorAt = DateTime.now();
+  }
+
   void _startPodcastProgressTimer() {
     _podcastProgressTimer?.cancel();
     _podcastProgressTimer = Timer.periodic(const Duration(seconds: 15), (_) {
@@ -2082,13 +2512,43 @@ class AudioPlayerService extends ChangeNotifier {
         return;
       }
 
+      // Provenance check (see _podAnchorEp). An episode the guard hasn't
+      // seen yet (restored at start-up) takes this reading as its anchor
+      // and saves from the next tick.
+      if (_podAnchorEp != epId) {
+        _anchorPodcast(epId, pos);
+        return;
+      }
+      final elapsed = DateTime.now().difference(_podAnchorAt).inSeconds;
+      if (pos > _podAnchorPos + elapsed * 2.5 + 20) {
+        AppLogger.instance.warning('🎙️ [podcast] not saving ${pos}s for episode '
+            '$epId: it was at ${_podAnchorPos}s ${elapsed}s ago (a position '
+            'from another item?)');
+        return;
+      }
+      _anchorPodcast(epId, pos);
+
+      // Paused = same spot as last save: nothing new to send (it PUT every
+      // 15 s while paused). One save at a time, so a dead server can't pile
+      // them up (Dec 3, 2026).
+      if (_podSaveInFlight || (epId == _podSavedEp && pos == _podSavedPos)) return;
+      _podSaveInFlight = true;
       _apiService.updateEpisodeProgress(
         epId,
         pos,
         isCompleted: dur > 0 && pos > dur * 0.9,
-      ).catchError((e) => print('Podcast progress save error: $e'));
+      ).then((_) {
+        _podSavedEp = epId;
+        _podSavedPos = pos;
+      }).catchError((Object e) {
+        print('Podcast progress save error: $e');
+      }).whenComplete(() => _podSaveInFlight = false);
     });
   }
+
+  bool _podSaveInFlight = false;
+  int? _podSavedEp;
+  int? _podSavedPos;
 
   /// Update podcast episode tracking when queue advances to next episode
   void _updatePodcastEpisodeFromSong(Song song) {
@@ -2105,6 +2565,7 @@ class AudioPlayerService extends ChangeNotifier {
       ).catchError((e) => print('⚠️ Mark previous episode completed failed: $e'));
     }
     _currentEpisodeId = newEpisodeId;
+    _anchorPodcast(newEpisodeId, song.playedPosition);
     _podcastEpisodeTitle = song.title;
     // New episode → reset per-episode auto-skip guards and restart
     // the timer. Intro skip doesn't re-fire on queue advance (user
@@ -2117,6 +2578,7 @@ class AudioPlayerService extends ChangeNotifier {
 
   Future<void> playFromQueue(int index) async {
     if (index < 0 || index >= _queue.length) return;
+    _cancelCrossfade(); // see playPodcastEpisode
     // Only clear podcast mode if switching to real music.
     if (!_queue[index].isPodcast) {
       _clearPodcastMode();
@@ -2433,6 +2895,14 @@ class AudioPlayerService extends ChangeNotifier {
     final insertIndex = _currentIndex + 1;
     _queue.insert(insertIndex, song);
     _originalQueue.add(song);
+    // Nov 27, 2026: simpson1045 added "Shakin'" as Play Next on a shuffled simpson1045's
+    // Mix, pressed Next and got "Don't You (Forget About Me)". Log enough
+    // to see which step went wrong next time.
+    AppLogger.instance.info('[queue.playNext] "${song.title}" at $insertIndex; '
+        'current=$_currentIndex "${_currentSong?.title}" '
+        '(queue[$_currentIndex]="${_queue[_currentIndex].title}"), '
+        'after it: "${insertIndex + 1 < _queue.length ? _queue[insertIndex + 1].title : '-'}", '
+        'shuffled=$_isShuffled lookahead=$_lookaheadIndex crossfading=$_isCrossfading');
     if (!isCasting) _refreshLookahead();
     notifyListeners();
   }
@@ -2465,6 +2935,16 @@ class AudioPlayerService extends ChangeNotifier {
   Future<void> next() async {
     if (isControlling) {
       _syncService.sendRemoteCommand('next');
+      return;
+    }
+    if (TvModeService.instance.isActive) {
+      await TvModeService.instance.handleCommand('next', const {});
+      return;
+    }
+    // A book has no next track: Next (notification, car, media keys) is
+    // +30 s, like every audiobook app.
+    if (isPlayingAudiobook) {
+      await skipBy(const Duration(seconds: 30));
       return;
     }
     // Joined a headless cast: the backend owns that queue.
@@ -2504,6 +2984,10 @@ class AudioPlayerService extends ChangeNotifier {
     // Compute the next index (repeat-all wraps to 0), stepping over held
     // songs.
     final nextPlayable = _nextPlayableIndex(_currentIndex);
+    AppLogger.instance.info('[queue.next] from $_currentIndex "${_currentSong?.title}" '
+        '-> ${nextPlayable ?? '-'} "${nextPlayable != null ? _queue[nextPlayable].title : '-'}" '
+        '(queue ${_queue.length}, shuffled=$_isShuffled, '
+        'queue[${_currentIndex + 1}]="${_currentIndex + 1 < _queue.length ? _queue[_currentIndex + 1].title : '-'}")');
     if (nextPlayable == null) return; // End of queue, no repeat.
     final int target = nextPlayable;
     _currentIndex = target;
@@ -2536,6 +3020,15 @@ class AudioPlayerService extends ChangeNotifier {
   Future<void> previous({bool force = false}) async {
     if (isControlling) {
       _syncService.sendRemoteCommand('previous', args: {'force': force});
+      return;
+    }
+    if (TvModeService.instance.isActive) {
+      await TvModeService.instance.handleCommand('previous', const {});
+      return;
+    }
+    // In a book, Previous is back 10 s.
+    if (isPlayingAudiobook) {
+      await skipBy(const Duration(seconds: -10));
       return;
     }
     // Joined a headless cast: the backend owns that queue.
@@ -2658,7 +3151,8 @@ class AudioPlayerService extends ChangeNotifier {
         _currentIndex = 0;
         if (_queue.isNotEmpty) _currentSong = _queue[0];
       }
-      print('🔀 Queue shuffled: ${_queue.length} songs (current track untouched)');
+      AppLogger.instance.info('[queue.shuffle] on: ${_queue.length} songs, current '
+          '"${_currentSong?.title}" at 0, next "${_queue.length > 1 ? _queue[1].title : '-'}"');
     } else {
       // Restore original order; relocate the current song's index.
       _queue = List.from(_originalQueue);
@@ -2777,13 +3271,22 @@ class AudioPlayerService extends ChangeNotifier {
     _crossfadeDuration = Duration(seconds: seconds);
   }
 
+  /// Where [songId] sits in the queue. Trusts [hint] (default: the current
+  /// index) when that slot really holds the song. A playlist can list a song
+  /// twice, and the first copy is the wrong one: restoring at the second
+  /// "I Want a New Drug" jumped back 35 songs and replayed them (Dec 7).
+  int _queueIndexOf(int songId, [int? hint]) {
+    final h = hint ?? _currentIndex;
+    if (h >= 0 && h < _queue.length && _queue[h].id == songId) return h;
+    return _queue.indexWhere((s) => s.id == songId);
+  }
+
   // Determine next song index for crossfade (returns null if no next song)
   int? _getNextCrossfadeIndex() {
     if (_useJustAudio) {
       // For just_audio: find current song in _queue (shuffled order) and return the next
       if (_currentSong == null) return null;
-      final currentQueueIdx =
-          _queue.indexWhere((s) => s.id == _currentSong!.id);
+      final currentQueueIdx = _queueIndexOf(_currentSong!.id);
       if (currentQueueIdx >= 0) {
         return repeatOnceArmed
             ? currentQueueIdx
@@ -2814,6 +3317,7 @@ class AudioPlayerService extends ChangeNotifier {
         _isCrossfading ||
         _crossfadeTriggered ||
         isPlayingPodcast ||
+        isPlayingAudiobook ||
         _repeatMode == RepeatMode.one) {
       return;
     }
@@ -2825,8 +3329,33 @@ class AudioPlayerService extends ChangeNotifier {
     if (_duration.inSeconds <= _crossfadeDuration.inSeconds * 2) return;
     final remainingMs = _duration.inMilliseconds - position.inMilliseconds;
     if (remainingMs > 0 && remainingMs <= _crossfadeDuration.inMilliseconds) {
+      // An album playing in order is a CD: the next track gets the gapless
+      // hand-off, never a fade (the Grinch story faded into itself, Dec 11).
+      final nextIndex = _computeNextIndex();
+      if (nextIndex != null &&
+          nextIndex >= 0 &&
+          nextIndex < _queue.length &&
+          _isAlbumContinuation(_currentSong, _queue[nextIndex])) {
+        _crossfadeTriggered = true; // decided for this song; let it roll
+        AppLogger.instance.info('[player.crossfade] skipped: '
+            '"${_queue[nextIndex].title}" continues the album (gapless)');
+        return;
+      }
       _startCrossfade();
     }
+  }
+
+  /// [next] is the track right after [cur] on the same album: next track
+  /// number on the same disc, or track 1 of the next disc.
+  bool _isAlbumContinuation(Song? cur, Song next) {
+    if (cur == null || cur.albumId <= 0 || cur.albumId != next.albumId) {
+      return false;
+    }
+    if (cur.trackNumber <= 0 || next.trackNumber <= 0) return false;
+    final curDisc = cur.discNumber <= 0 ? 1 : cur.discNumber;
+    final nextDisc = next.discNumber <= 0 ? 1 : next.discNumber;
+    if (nextDisc == curDisc) return next.trackNumber == cur.trackNumber + 1;
+    return nextDisc == curDisc + 1 && next.trackNumber == 1;
   }
 
   void _startCrossfade() {
@@ -3300,7 +3829,7 @@ class AudioPlayerService extends ChangeNotifier {
   /// go above 1.0, mpv on desktop can reach 1.3). Stations and podcasts,
   /// and songs without an analysis, play unchanged.
   double _gainFor(Song? song) {
-    if (!_replayGainEnabled || song == null || song.isStation || song.isPodcast) {
+    if (!_replayGainEnabled || song == null || song.isStation || song.isSpokenWord) {
       return 1.0;
     }
     final lufs = song.integratedLoudnessLufs;
@@ -3373,7 +3902,8 @@ class AudioPlayerService extends ChangeNotifier {
     notifyListeners();
   }
 
-  double getVolume() => _volume;
+  double getVolume() =>
+      isControlling ? (_syncService.targetVolume as double? ?? _volume) : _volume;
 
   /// Duck volume for weather alerts — does NOT save to prefs
   void duckVolume(double factor) {
@@ -3395,10 +3925,17 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
     _playbackSpeed = speed.clamp(0.5, 2.0);
+    final forBook = isPlayingAudiobook;
+    if (forBook) {
+      _bookSpeed = _playbackSpeed;
+    } else {
+      _musicSpeed = _playbackSpeed;
+    }
     await _active.setSpeed(_playbackSpeed);
     await _active.setPitchCorrectionEnabled(_pitchCorrectionEnabled);
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble('playback_speed', _playbackSpeed);
+    await prefs.setDouble(
+        forBook ? 'playback_speed_audiobook' : 'playback_speed', _playbackSpeed);
     notifyListeners();
   }
 
@@ -3413,7 +3950,9 @@ class AudioPlayerService extends ChangeNotifier {
 
   Future<void> _loadPlaybackSpeed() async {
     final prefs = await SharedPreferences.getInstance();
-    _playbackSpeed = prefs.getDouble('playback_speed') ?? 1.0;
+    _musicSpeed = prefs.getDouble('playback_speed') ?? 1.0;
+    _bookSpeed = prefs.getDouble('playback_speed_audiobook') ?? 1.0;
+    _playbackSpeed = isPlayingAudiobook ? _bookSpeed : _musicSpeed;
     _pitchCorrectionEnabled = prefs.getBool('pitch_correction_enabled') ?? true;
     await _active.setSpeed(_playbackSpeed);
     await _active.setPitchCorrectionEnabled(_pitchCorrectionEnabled);
@@ -3475,6 +4014,9 @@ class AudioPlayerService extends ChangeNotifier {
 
   Future<void> _savePlaybackState({bool includeFullQueue = true}) async {
     if (_deviceId == null) return;
+    // TV mode showing a cast: the local player is idle, and saving it would
+    // stamp its old spot as the newest (Nov 29: 7:53:37 won the restore).
+    if (TvModeService.instance.isActive) return;
     // Joined someone else's cast: the queue is theirs. Keep the phone's
     // saved playback as it was before joining — that's what comes back.
     if (_preJoinQueue != null) return;
@@ -3583,9 +4125,18 @@ class AudioPlayerService extends ChangeNotifier {
       _syncService?.onLocalStateChanged();
     } catch (e) {
       print('❌ Failed to save playback state: $e');
-      AppLogger.instance.error('Save playback state failed: $e');
+      // An error log ships the log batch right away; with the server down
+      // every click did that (Dec 3, 2026). Once a minute is plenty.
+      final now = DateTime.now();
+      if (_lastSaveErrorLog == null ||
+          now.difference(_lastSaveErrorLog!) > const Duration(minutes: 1)) {
+        _lastSaveErrorLog = now;
+        AppLogger.instance.error('Save playback state failed: $e');
+      }
     }
   }
+
+  DateTime? _lastSaveErrorLog;
 
   /// Resume playback from another device's current state.
   ///
@@ -3738,8 +4289,80 @@ class AudioPlayerService extends ChangeNotifier {
     }
   }
 
+  // ── Chapters, for commands (the Now Playing screen keeps its own copy) ──
+  int? _cmdChaptersFor;
+  List<SongChapter> _cmdChapters = const [];
+
+  Future<List<SongChapter>> _chaptersForCurrent() async {
+    final song = currentSong;
+    if (song == null) return const [];
+    if (_cmdChaptersFor == song.id) return _cmdChapters;
+    final raw = song.id < 0
+        ? await _apiService.getEpisodeChapters(-song.id) // legacy podcast row
+        : await _apiService.getSongChapters(song.id);
+    var ch = raw.map((m) => SongChapter.fromJson(m)).toList()
+      ..sort((a, b) => a.startTimeSeconds.compareTo(b.startTimeSeconds));
+    if (ch.isNotEmpty && ch.first.startTimeSeconds > 5) {
+      ch = [
+        const SongChapter(
+            orderIndex: -1, startTimeSeconds: 0, title: 'Intro', isSkippable: false),
+        ...ch,
+      ];
+    }
+    _cmdChaptersFor = song.id;
+    _cmdChapters = ch;
+    return ch;
+  }
+
+  /// restart | next | previous | goto (number, 1-based, Intro counts).
+  Future<void> chapterCommand(String action, {int? number}) async {
+    final ch = await _chaptersForCurrent();
+    if (ch.isEmpty) return;
+    final pos = position.inSeconds;
+    var idx = 0;
+    for (var i = 0; i < ch.length; i++) {
+      if (ch[i].startTimeSeconds <= pos) idx = i;
+    }
+    int target;
+    switch (action) {
+      case 'next':
+        if (idx + 1 >= ch.length) return;
+        target = idx + 1;
+        break;
+      case 'previous':
+        target = idx > 0 ? idx - 1 : 0;
+        break;
+      case 'goto':
+        final n = number ?? 0;
+        if (n < 1 || n > ch.length) return;
+        target = n - 1;
+        break;
+      default: // restart
+        target = idx;
+    }
+    AppLogger.instance.info('[chapter] $action -> ${target + 1}/${ch.length} '
+        '"${ch[target].title}"');
+    await seek(Duration(seconds: ch[target].startTimeSeconds));
+  }
+
+  /// Play an audiobook by its song id (fresh from the server: this user's
+  /// saved spot).
+  Future<void> playAudiobookById(int id) async {
+    try {
+      final data = await _apiService.getAudiobook(id);
+      final book = Song.fromJson((data['book'] as Map).cast<String, dynamic>());
+      await playAudiobook(book);
+    } catch (e) {
+      AppLogger.instance.warning('📚 [book] play $id by command failed: $e');
+    }
+  }
+
   /// Execute a remote command (used by DeviceSyncService for remote control)
   Future<void> executeRemoteCommand(String command, Map<String, dynamic> args) async {
+    // TV mode with a cast up: the phone/ADMS is controlling what's on the
+    // TV, never a second local copy (which can't open the audio device the
+    // TV holds in exclusive mode; that crashed this app on Nov 29).
+    if (await TvModeService.instance.handleCommand(command, args)) return;
     switch (command) {
       case 'play':
         if (!_isPlaying) togglePlayPause();
@@ -3788,6 +4411,30 @@ class AudioPlayerService extends ChangeNotifier {
       case 'toggle_black_screen':
         onRemoteBlackScreenToggle?.call();
         break;
+      case 'skip_by':
+        final secs = args['seconds'];
+        if (secs is num) {
+          await skipBy(Duration(milliseconds: (secs * 1000).round()));
+        }
+        break;
+      case 'chapter':
+        await chapterCommand('${args['action'] ?? 'restart'}',
+            number: args['number'] is num ? (args['number'] as num).toInt() : null);
+        break;
+      case 'play_audiobook_id':
+        final id = args['id'];
+        if (id is num) await playAudiobookById(id.toInt());
+        break;
+      case 'play_audiobook':
+        final raw = args['song'];
+        if (raw is Map) {
+          final fromMs = args['from_ms'];
+          playAudiobook(
+            Song.fromJson(Map<String, dynamic>.from(raw)),
+            from: fromMs is num ? Duration(milliseconds: fromMs.toInt()) : null,
+          );
+        }
+        break;
       default:
         print('⚠️ Unknown remote command: $command');
     }
@@ -3808,6 +4455,31 @@ class AudioPlayerService extends ChangeNotifier {
       await Future.delayed(const Duration(milliseconds: 100));
     }
     AppLogger.instance.info('💾 [restore] no login token after 10 s; trying anyway');
+  }
+
+  /// A restored audiobook takes its spot from the server's book progress
+  /// (see restorePlaybackState). Not once playback has started.
+  Future<void> _syncRestoredBook() async {
+    final song = _currentSong;
+    if (song == null) return;
+    try {
+      final data = await _apiService.getAudiobook(song.id)
+          .timeout(const Duration(seconds: 10));
+      final book = (data['book'] as Map?)?.cast<String, dynamic>();
+      if (book == null || _currentSong?.id != song.id || _isPlaying || _hasLoadedCurrent) {
+        return;
+      }
+      final pos = (book['played_position'] as num?)?.toInt() ?? 0;
+      if (book['is_completed'] == true || pos <= 0) return;
+      if ((pos - _position.inSeconds).abs() <= 3) return;
+      AppLogger.instance.info('📚 [restore] "${song.title}": book progress '
+          '${_formatDuration(Duration(seconds: pos))} replaces this device\'s '
+          '${_formatDuration(_position)}');
+      _position = Duration(seconds: pos);
+      notifyListeners();
+    } catch (e) {
+      AppLogger.instance.warning('📚 [restore] book progress check failed: $e');
+    }
   }
 
   Future<void> restorePlaybackState() async {
@@ -3835,6 +4507,7 @@ class AudioPlayerService extends ChangeNotifier {
     // written first on every save; the server's is a slow network call that
     // an app update can kill mid-flight, leaving the server's copy stale.
     final localSongId = _currentSong?.id;
+    final localIndex = _currentIndex;
     final localPosition = _position;
     DateTime? localSavedAt;
     try {
@@ -3944,7 +4617,7 @@ class AudioPlayerService extends ChangeNotifier {
               localSavedAt != null &&
               (serverAt == null ||
                   localSavedAt.isAfter(serverAt.add(const Duration(seconds: 2))))) {
-            final i = _queue.indexWhere((s) => s.id == localSongId);
+            final i = _queueIndexOf(localSongId, localIndex);
             if (i >= 0) {
               _currentIndex = i;
               _currentSong = _queue[i];
@@ -3957,6 +4630,11 @@ class AudioPlayerService extends ChangeNotifier {
             'from the $from copy (phone ${localSavedAt?.toIso8601String() ?? '-'}, '
             'server ${serverAt?.toIso8601String() ?? '-'})',
           );
+          // Books: the spot lives in the book's progress, which every device
+          // AND a TV cast write. This device's snapshot can be hours stale
+          // (Nov 29: the TV PC restored Jurassic Park at 7:53:37 while the cast
+          // had saved 9:33:44).
+          if (_currentSong?.isAudiobook == true) unawaited(_syncRestoredBook());
 
           // Cold-start podcast auto-sync. The per-device playback_state
           // above is THIS device's snapshot, but a podcast episode's
@@ -4277,7 +4955,10 @@ class AudioPlayerService extends ChangeNotifier {
   void _startSaveTimer() {
     _saveTimer?.cancel();
     _saveTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (_isPlaying) _savePositionOnly();
+      if (_isPlaying) {
+        _savePositionOnly();
+        if (isPlayingAudiobook) _saveBookProgress(); // throttled to 10 s
+      }
     });
   }
 
@@ -4494,6 +5175,25 @@ class AudioPlayerService extends ChangeNotifier {
   Future<void> shutdownForExit() async {
     _stopSaveTimer();
     _cancelCrossfade();
+    // Silence first. The saves below go to the server (up to ~4 s on a slow
+    // link), and until Nov 27, 2026 the music kept playing that long after
+    // the window had already closed. Mute + pause keeps the position, so
+    // the saves still record the right spot.
+    final keep = _position;
+    for (final deck in [_deckAEngine, _deckBEngine]) {
+      try {
+        await deck?.setVolume(0).timeout(const Duration(milliseconds: 300));
+      } catch (_) {}
+      try {
+        await deck?.pause().timeout(const Duration(milliseconds: 500));
+      } catch (_) {}
+    }
+    _position = keep;
+    if (isPlayingAudiobook) {
+      try {
+        await _saveBookProgress(force: true).timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
     try {
       await savePlaybackState().timeout(const Duration(seconds: 2));
     } catch (_) {}
@@ -4511,6 +5211,8 @@ class AudioPlayerService extends ChangeNotifier {
     _connectivitySubscription?.cancel();
     _playWatchdog?.cancel();
     _stallCheckTimer?.cancel();
+    _serverWaitTimer?.cancel();
+    _podcastProgressTimer?.cancel();
     _stopSaveTimer();
     _cancelCrossfade();
     _stopWidgetProgressTimer();

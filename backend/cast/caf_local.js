@@ -1,5 +1,5 @@
 // caf_local.js — stands in for Google's CAF receiver SDK when the cast
-// screen runs outside a Chromecast: the NASRadio TV app on ELKO loads
+// screen runs outside a Chromecast: the NASRadio TV app on the TV PC loads
 // /cast/tv.html, which is receiver.html with this file in place of the SDK.
 //
 // It provides the slice of cast.framework that receiver.js uses, plays
@@ -12,7 +12,7 @@
   'use strict';
 
   const params = new URLSearchParams(location.search);
-  const PLAYER = params.get('player') || 'ELKO';
+  const PLAYER = params.get('player') || 'TV';
   const KEY = params.get('key') || '';
 
   const NS_CONNECTION = 'urn:x-cast:com.google.cast.tp.connection';
@@ -250,7 +250,7 @@
   // Phase 3 (Nov 21, 2026): when the NASRadio TV app has mpv (preload.js
   // window.nasradioTV.mpv), the audio plays through mpv, which sends Dolby
   // and DTS to the Denon as untouched bitstreams. Chromium can't (no Dolby
-  // decoder, no passthrough to HDMI): a Dolby Atmos .m4a sat IDLE on ELKO.
+  // decoder, no passthrough to HDMI): a Dolby Atmos .m4a sat IDLE on the TV PC.
   // This object looks like the slice of an <audio> element that this file
   // and receiver.js use, so nothing else changes. mpv reports its position
   // 4x a second; between reports it's extrapolated so the waveform stays

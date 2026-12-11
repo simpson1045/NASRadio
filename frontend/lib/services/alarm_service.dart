@@ -7,6 +7,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../main.dart' show globalAudioPlayerService;
 import '../models/song.dart';
@@ -152,17 +153,93 @@ class AlarmService {
           AppLogger.instance.info('⏰ [alarm] ended (${call.arguments})');
           ringing.value = null;
           break;
+        case 'activityReady':
+          // The screen is up (sent from MainActivity.onResume). Does what the
+          // resume listener below should, for the case it misses: a process
+          // started in the background whose "resumed" never arrives.
+          if (_started) {
+            unawaited(_drainNativeLog());
+          } else {
+            unawaited(_startup());
+          }
+          break;
       }
     });
+    // Started in the background (Android Auto, a media button, the widget):
+    // MainActivity isn't there, and the native half of this channel lives in
+    // it, so every call is a MissingPluginException. Before Dec 2, 2026 the
+    // setup just failed until the next normal launch. Now it retries when
+    // the app comes to the foreground, which is also when the alarm's own
+    // log (AlarmLog, Kotlin) is collected into the NASRadio log.
+    _lifecycle ??= AppLifecycleListener(onResume: () {
+      if (_started) {
+        unawaited(_drainNativeLog());
+      } else {
+        unawaited(_startup());
+      }
+    });
+    await _startup();
+  }
+
+  bool _started = false;
+  AppLifecycleListener? _lifecycle;
+
+  Future<void> _startup() async {
     // Launched BY the alarm (cold start): the "ringing" event fired before
     // Dart was listening, so ask.
     try {
       final r = await _channel.invokeMethod('getRinging');
+      _started = true;
       if (r != null) _onRinging(_asMap(r));
+    } on MissingPluginException {
+      AppLogger.instance.info('⏰ [alarm] started in the background: alarm setup waits for the app to open');
+      return;
     } catch (e) {
+      _started = true;
       AppLogger.instance.info('⏰ [alarm] getRinging failed: $e');
     }
+    await _drainNativeLog();
     unawaited(_refreshWhenLoggedIn());
+  }
+
+  /// The Kotlin side's diary (fired, how late, music or tone and why,
+  /// snoozed, stopped, re-armed), with the times it happened.
+  /// The phone keeps the diary (last 300 lines); this asks for the lines
+  /// after [_logCursorKey], logs them, uploads at once, and only then moves
+  /// the cursor. A session killed before its upload re-sends next time
+  /// (Dec 3, 2026: take-and-delete plus a 30 s upload lost a morning).
+  static const _logCursorKey = 'alarm_log_shipped_t';
+
+  Future<void> _drainNativeLog() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final since = prefs.getInt(_logCursorKey) ?? 0;
+      final raw = await _channel.invokeMethod<String>('takeLog', since) ?? '[]';
+      var newest = since;
+      for (final j in jsonDecode(raw) as List) {
+        final m = Map<String, dynamic>.from(j as Map);
+        newest = max(newest, (m['t'] as num).toInt());
+        final t = DateTime.fromMillisecondsSinceEpoch((m['t'] as num).toInt());
+        String two(int n) => n.toString().padLeft(2, '0');
+        final at = '${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
+        final line = '⏰ [alarm-native $at] ${m['m']}';
+        switch (m['l']) {
+          case 'E':
+            AppLogger.instance.error(line);
+            break;
+          case 'W':
+            AppLogger.instance.warning(line);
+            break;
+          default:
+            AppLogger.instance.info(line);
+        }
+      }
+      if (newest > since && await AppLogger.instance.shipNow()) {
+        await prefs.setInt(_logCursorKey, newest);
+      }
+    } catch (e) {
+      AppLogger.instance.info('⏰ [alarm] native log not collected: $e');
+    }
   }
 
   /// Stream links carry the media token, which only exists after login:
@@ -178,6 +255,10 @@ class AlarmService {
         await save(alarms);
         AppLogger.instance.info('⏰ [alarm] song lists refreshed');
       }
+      // One line per app start that says the phone is armed (or isn't).
+      final next = await nextAlarmAt();
+      AppLogger.instance.info('⏰ [alarm] ${alarms.where((a) => a.enabled).length} '
+          'of ${alarms.length} alarm(s) on, next ring: ${next ?? 'none'}');
     } catch (e) {
       AppLogger.instance.info('⏰ [alarm] refresh failed: $e');
     }
@@ -379,6 +460,8 @@ class AlarmService {
 
   Future<void> openFullScreenSettings() =>
       _channel.invokeMethod('openFullScreenSettings');
+  Future<void> openOverlaySettings() =>
+      _channel.invokeMethod('openOverlaySettings');
   Future<void> openExactAlarmSettings() =>
       _channel.invokeMethod('openExactAlarmSettings');
 }

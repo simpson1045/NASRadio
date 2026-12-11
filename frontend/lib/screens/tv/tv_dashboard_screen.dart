@@ -249,7 +249,7 @@ class _TvSongCard extends StatelessWidget {
             ClipRRect(
               borderRadius: BorderRadius.circular(8),
               child: CachedNetworkImage(
-                imageUrl: apiService.getArtworkUrl(song.albumId),
+                imageUrl: apiService.getArtworkUrl(song.albumId, fit: 200),
                 width: 200,
                 height: 200,
                 fit: BoxFit.cover,

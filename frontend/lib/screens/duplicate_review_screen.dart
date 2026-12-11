@@ -299,7 +299,7 @@ class _DuplicateReviewScreenState extends State<DuplicateReviewScreen> {
                 borderRadius: BorderRadius.circular(4),
                 child: artworkPath != null
                     ? CachedNetworkImage(
-                        imageUrl: _apiService.getArtworkUrl(albumId),
+                        imageUrl: _apiService.getArtworkUrl(albumId, fit: 60),
                         width: 60,
                         memCacheWidth: 120,
                         height: 60,

@@ -1,8 +1,8 @@
 // NASRadio TV: the audio player is mpv, not Chromium (Phase 3, Nov 21, 2026).
 // Chromium can't decode Dolby (E-AC-3/AC-3/TrueHD) or DTS, and no browser can
-// pass a bitstream through to HDMI, so a Dolby Atmos track sat IDLE on ELKO.
+// pass a bitstream through to HDMI, so a Dolby Atmos track sat IDLE on the TV PC.
 // mpv in WASAPI exclusive mode bitstreams them to the Denon untouched (the
-// same audio settings as ELKO's movie mpv.conf), and plays everything else
+// same audio settings as the TV PC's movie mpv.conf), and plays everything else
 // (FLAC, multichannel FLAC, stereo) as PCM. The page keeps drawing the screen;
 // caf_local.js drives this through preload.js.
 //
@@ -45,7 +45,7 @@ class MpvController {
       '--no-config', '--idle=yes', '--no-video', '--force-window=no',
       '--audio-display=no', '--terminal=no', '--keep-open=no',
       `--input-ipc-server=${PIPE}`,
-      // ELKO's movie mpv.conf audio, proven with the Denon:
+      // the TV PC's movie mpv.conf audio, proven with the Denon:
       '--audio-exclusive=yes', '--audio-spdif=ac3,eac3,dts-hd,truehd',
       '--wasapi-exclusive-buffer=100000', '--audio-buffer=1.0',
       // Music, not movies: the source's own channel layout (stereo stays

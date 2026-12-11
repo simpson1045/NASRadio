@@ -24,6 +24,9 @@ class ChapterStrip extends StatefulWidget {
 }
 
 class _ChapterStripState extends State<ChapterStrip> {
+  static const double _cardWidth = 200;
+  static const double _cardGap = 8;
+  static const double _listPadding = 16;
   final ScrollController _scroll = ScrollController();
   int? _lastAutoScrolledIndex;
 
@@ -49,9 +52,14 @@ class _ChapterStripState extends State<ChapterStrip> {
     final idx = _currentChapterIndex();
     if (_lastAutoScrolledIndex == idx) return;
     _lastAutoScrolledIndex = idx;
-    // Approximate width — chapters are variable but centering is best-effort.
-    const double estimatedWidth = 240.0;
-    final target = (idx * estimatedWidth) - 100.0;
+    // Cards are a fixed width, so the active one can be centered exactly.
+    // (Nov 24, 2026: widths varied 160-320 px against a guessed 240, so the
+    // strip landed mid-card: a blank half-card on the left and the active
+    // card pushed under the chapter-list button.)
+    final viewport = _scroll.position.viewportDimension;
+    final target = _listPadding +
+        idx * (_cardWidth + _cardGap) -
+        (viewport - _cardWidth) / 2;
     final clamped = target.clamp(0.0, _scroll.position.maxScrollExtent);
     _scroll.animateTo(
       clamped,
@@ -71,9 +79,9 @@ class _ChapterStripState extends State<ChapterStrip> {
       child: ListView.separated(
         controller: _scroll,
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
+        padding: const EdgeInsets.symmetric(horizontal: _listPadding),
         itemCount: widget.chapters.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        separatorBuilder: (_, __) => const SizedBox(width: _cardGap),
         itemBuilder: (context, i) {
           final chapter = widget.chapters[i];
           final isActive = i == activeIdx;
@@ -90,7 +98,7 @@ class _ChapterStripState extends State<ChapterStrip> {
             borderRadius: BorderRadius.circular(8),
             onTap: () => widget.onSeek(Duration(seconds: chapter.startTimeSeconds)),
             child: Container(
-              constraints: const BoxConstraints(minWidth: 160, maxWidth: 320),
+              width: _cardWidth,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
                 color: isActive ? activeColor : baseColor,

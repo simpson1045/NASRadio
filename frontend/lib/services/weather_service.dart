@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
@@ -8,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:audioplayers/audioplayers.dart' as ap;
+import 'app_logger.dart';
 import 'audio_player_service.dart';
 
 /// Current weather observation data from NWS
@@ -100,12 +102,28 @@ class WeatherService extends ChangeNotifier {
   // multi-day fire weather watch) isn't re-announced on every single app open.
   List<String> _announcedAlertIds = [];
 
+  // Wording of alerts already spoken (event + headline) -> when. NWS sometimes
+  // reissues the same alert under a new ID; same words within 6 h = skip.
+  Map<String, int> _spokenTexts = {};
+
+  // Warning types already shown (banner + voice) -> until when (ms): the
+  // alert's expiry. Persisted, so a restart doesn't bring the banner back.
+  Map<String, int> _shownEvents = {};
+
+  String? _lastStationUsed;
+
+  void _saveShownEvents() {
+    final copy = json.encode(_shownEvents);
+    SharedPreferences.getInstance()
+        .then((p) => p.setString('weather_shown_events', copy));
+  }
+
   // Chime player
   final ap.AudioPlayer _chimePlayer = ap.AudioPlayer();
 
-  // Ambient sound player
-  final ap.AudioPlayer _ambientPlayer = ap.AudioPlayer();
-  bool _ambientPlaying = false;
+  // (The "ambient rain" loop was removed Dec 4, 2026: a heavy-downpour hiss
+  // that played whenever the forecast said rain, ignored pause, and showed
+  // nothing on screen. It was simpson1045's months-old mystery hiss.)
 
   // Current state
   WeatherData? _currentWeather;
@@ -146,8 +164,6 @@ class WeatherService extends ChangeNotifier {
   String get alertMode => _alertMode;
   String _alertSeverity = 'severe_only'; // severe_only, all
   String get alertSeverity => _alertSeverity;
-  bool _ambientSounds = false;
-  bool get ambientSounds => _ambientSounds;
 
   // Callback for new alerts (used by UI for banners and TTS)
   void Function(WeatherAlert alert)? onNewAlert;
@@ -173,8 +189,24 @@ class WeatherService extends ChangeNotifier {
     _alertMode = prefs.getString('weather_alert_mode') ?? 'voice_and_banner';
     _alertSeverity =
         prefs.getString('weather_alert_severity') ?? 'severe_only';
-    _ambientSounds = prefs.getBool('weather_ambient_sounds') ?? false;
     _announcedAlertIds = prefs.getStringList('weather_announced_alert_ids') ?? [];
+    try {
+      final raw = prefs.getString('weather_spoken_texts');
+      if (raw != null) {
+        _spokenTexts = Map<String, int>.from(json.decode(raw) as Map);
+      }
+      final shown = prefs.getString('weather_shown_events');
+      if (shown != null) {
+        _shownEvents = Map<String, int>.from(json.decode(shown) as Map);
+      }
+    } catch (_) {}
+    // simpson1045's weather toggle keeps turning itself off "after updates"; nothing
+    // in the app clears it. Log every start so the next flip shows which
+    // device, when, and whether its other settings reset too (Dec 4, 2026).
+    AppLogger.instance.info('🌦️ [weather] settings at start: enabled=$_enabled '
+        'gps=$_useGps location=${_locationName.isEmpty ? '-' : _locationName} '
+        'alerts=$_alertMode/$_alertSeverity spokenIds=${_announcedAlertIds.length} '
+        'prefsKeys=${prefs.getKeys().length}');
 
     if (_enabled) {
       _startPolling();
@@ -210,18 +242,6 @@ class WeatherService extends ChangeNotifier {
     _alertSeverity = severity;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('weather_alert_severity', severity);
-    notifyListeners();
-  }
-
-  /// Update ambient sounds setting
-  Future<void> setAmbientSounds(bool value) async {
-    _ambientSounds = value;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('weather_ambient_sounds', value);
-    // Start or stop ambient sounds based on current conditions
-    if (_currentWeather != null) {
-      _updateAmbientSounds(_currentWeather!.description);
-    }
     notifyListeners();
   }
 
@@ -331,6 +351,7 @@ class WeatherService extends ChangeNotifier {
 
   /// Dismiss the latest alert banner
   void dismissAlert() {
+    stopAnnouncement();
     _latestAlert = null;
     notifyListeners();
   }
@@ -523,30 +544,53 @@ class WeatherService extends ChangeNotifier {
         return;
       }
 
-      final stationId =
-          features[0]['properties']['stationIdentifier'] as String;
+      // A station's newest reading can come back with every number blank
+      // (Dec 4, 2026: "Light Snow and Fog/Mist" and no temperature, wind or
+      // humidity, so the app showed none). Take the newest reading that has
+      // a temperature: this station's last few, then the next nearest. With
+      // nothing usable, keep the numbers already on screen.
+      Map<String, dynamic>? props;
+      String? usedStation;
+      String? newestDescription;
+      for (final f in features.take(3)) {
+        final id = f['properties']['stationIdentifier'] as String;
+        final r = await _httpClient.get(
+          Uri.parse('https://api.weather.gov/stations/$id/observations?limit=6'),
+          headers: {
+            'User-Agent': _userAgent,
+            'Accept': 'application/geo+json',
+          },
+        );
+        if (r.statusCode != 200) continue;
+        final obs = (json.decode(r.body)['features'] as List?) ?? const [];
+        for (final o in obs) {
+          final p = Map<String, dynamic>.from(o['properties'] as Map);
+          final desc = (p['textDescription'] as String?)?.trim() ?? '';
+          if (newestDescription == null && desc.isNotEmpty) {
+            newestDescription = desc;
+          }
+          if (p['temperature']?['value'] != null) {
+            props = p;
+            usedStation = id;
+            break;
+          }
+        }
+        if (props != null) break;
+      }
 
-      // Get latest observation
-      final obsResponse = await _httpClient.get(
-        Uri.parse(
-            'https://api.weather.gov/stations/$stationId/observations/latest'),
-        headers: {
-          'User-Agent': _userAgent,
-          'Accept': 'application/geo+json',
-        },
-      );
-
-      if (obsResponse.statusCode != 200) {
+      if (props == null) {
         _loading = false;
         if (_currentWeather == null) {
-          _error = 'Weather observation unavailable (HTTP ${obsResponse.statusCode})';
+          _error = 'Weather observation unavailable';
           notifyListeners();
         }
         return;
       }
-
-      final obsData = json.decode(obsResponse.body);
-      final props = obsData['properties'];
+      if (usedStation != _lastStationUsed) {
+        AppLogger.instance.info('🌦️ [weather] reading from $usedStation '
+            '(first listed: ${features[0]['properties']['stationIdentifier']})');
+        _lastStationUsed = usedStation;
+      }
 
       // Parse temperature (NWS returns Celsius)
       double? tempF;
@@ -582,8 +626,11 @@ class WeatherService extends ChangeNotifier {
         windDirection = _degreesToCardinal((windDir as num).toDouble());
       }
 
-      final textDescription =
-          (props['textDescription'] as String?) ?? 'Unknown';
+      // The reading with a temperature can be a few minutes older and
+      // unlabeled; the newest label wins.
+      final ownDescription = (props['textDescription'] as String?)?.trim() ?? '';
+      final textDescription = newestDescription ??
+          (ownDescription.isNotEmpty ? ownDescription : 'Unknown');
 
       // Determine day/night from the icon URL (contains /day/ or /night/)
       final iconUrl = (props['icon'] as String?) ?? '';
@@ -607,9 +654,6 @@ class WeatherService extends ChangeNotifier {
       _error = null;
       _loading = false;
       _consecutiveErrors = 0;
-
-      // Update ambient sounds based on current conditions
-      _updateAmbientSounds(textDescription);
 
       notifyListeners();
     } catch (e) {
@@ -681,6 +725,27 @@ class WeatherService extends ChangeNotifier {
 
         _seenAlertIds.add(id);
 
+        final expires = props['expires'] != null
+            ? DateTime.tryParse(props['expires'] as String)
+            : null;
+
+        // Shown already: the banner came back on EVERY app open (seen IDs
+        // lived in memory only) and NWS reissues the same warning every few
+        // hours under a new ID and new wording (Dec 4, 2026, Winter Storm
+        // Warning). One showing per warning type until it expires; reissues
+        // just push the end time out. Still goes into the history below.
+        final event = (props['event'] as String? ?? 'Weather Alert');
+        final eventKey = event.toLowerCase().trim();
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        final untilMs = (expires ?? DateTime.now().add(const Duration(hours: 12)))
+            .millisecondsSinceEpoch;
+        final shownUntil = _shownEvents[eventKey];
+        final alreadyShown = shownUntil != null && shownUntil > nowMs;
+        _shownEvents[eventKey] =
+            alreadyShown ? math.max(shownUntil, untilMs) : untilMs;
+        _shownEvents.removeWhere((_, until) => until < nowMs);
+        _saveShownEvents();
+
         final alert = WeatherAlert(
           id: id,
           event: props['event'] as String? ?? 'Weather Alert',
@@ -702,6 +767,12 @@ class WeatherService extends ChangeNotifier {
           _alertHistory.removeLast();
         }
 
+        if (alreadyShown) {
+          AppLogger.instance.info('🌦️ [weather] $event already shown; '
+              'no banner/voice until it expires');
+          continue;
+        }
+
         // Set as latest for banner display
         _latestAlert = alert;
         notifyListeners();
@@ -720,7 +791,7 @@ class WeatherService extends ChangeNotifier {
       id: 'test-${DateTime.now().millisecondsSinceEpoch}',
       event: 'Severe Thunderstorm Warning',
       headline:
-          'Severe Thunderstorm Warning issued for Elko County until 9:45 PM. '
+          'Severe Thunderstorm Warning issued for Example County until 9:45 PM. '
           'Large hail and damaging winds expected.',
       severity: 'Severe',
       urgency: 'Immediate',
@@ -774,7 +845,20 @@ class WeatherService extends ChangeNotifier {
     _announcedAlertIds.add(alert.id);
     _saveAnnouncedAlertIds();
 
+    // Same wording under a new NWS ID within 6 h: already heard it.
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final textKey = '${alert.event}|${alert.headline}'.toLowerCase().trim();
+    _spokenTexts.removeWhere((_, t) => now - t > const Duration(hours: 6).inMilliseconds);
+    if (_spokenTexts.containsKey(textKey)) {
+      AppLogger.instance.info('🌦️ [weather] not re-reading a duplicate alert: ${alert.event}');
+      return;
+    }
+    _spokenTexts[textKey] = now;
+    SharedPreferences.getInstance().then(
+        (p) => p.setString('weather_spoken_texts', json.encode(_spokenTexts)));
+
     _announcing = true;
+    final gen = _announceGen;
 
     try {
       await _initTts();
@@ -804,6 +888,9 @@ class WeatherService extends ChangeNotifier {
         print('Chime playback error: $e');
       }
 
+      // X tapped during the chime: don't start talking.
+      if (gen != _announceGen) return;
+
       // Build the announcement text
       final text =
           'National Weather Service ${alert.event}. ${alert.headline}';
@@ -818,7 +905,28 @@ class WeatherService extends ChangeNotifier {
     }
   }
 
+  int _announceGen = 0;
+
+  /// The alert banner's X: shut up now. Stops the voice and the chime, drops
+  /// anything queued behind it, and gives the music its volume back. (It
+  /// only hid the banner; a long NWS text kept reading to the end.)
+  Future<void> stopAnnouncement() async {
+    _announceGen++;
+    _announcementQueue.clear();
+    if (!_announcing) return;
+    _announcing = false;
+    try {
+      await _tts?.stop();
+    } catch (_) {}
+    try {
+      await _chimePlayer.stop();
+    } catch (_) {}
+    audioPlayerService?.restoreVolume();
+    AppLogger.instance.info('🌦️ [weather] alert readout stopped (X tapped)');
+  }
+
   void _onTtsComplete() {
+    if (!_announcing) return; // already stopped by the X
     // Restore volume
     audioPlayerService?.restoreVolume();
     _announcing = false;
@@ -880,53 +988,27 @@ class WeatherService extends ChangeNotifier {
     return directions[index];
   }
 
-  /// Update ambient weather sounds based on current conditions
-  void _updateAmbientSounds(String description) {
-    if (!_ambientSounds || !_enabled) {
-      _stopAmbientSounds();
-      return;
+  /// 'snow', 'rain' or null: what the home screen's tap-the-weather shower
+  /// shows (Dec 4, 2026 Easter egg).
+  String? get precipitation {
+    if (!_enabled) return null;
+    final d = (_currentWeather?.description ?? '').toLowerCase();
+    if (d.contains('snow') || d.contains('flurr') || d.contains('blizzard')) {
+      return 'snow';
     }
-
-    final desc = description.toLowerCase();
-    final isRaining = desc.contains('rain') ||
-        desc.contains('drizzle') ||
-        desc.contains('shower') ||
-        desc.contains('thunder');
-
-    if (isRaining && !_ambientPlaying) {
-      _startAmbientSounds();
-    } else if (!isRaining && _ambientPlaying) {
-      _stopAmbientSounds();
+    if (d.contains('rain') || d.contains('drizzle') || d.contains('shower') ||
+        d.contains('thunder') || d.contains('sleet')) {
+      return 'rain';
     }
-  }
-
-  Future<void> _startAmbientSounds() async {
-    try {
-      await _ambientPlayer.setVolume(0.15);
-      await _ambientPlayer.setReleaseMode(ap.ReleaseMode.loop);
-      await _ambientPlayer.play(ap.AssetSource('sounds/rain_ambient.wav'));
-      _ambientPlaying = true;
-    } catch (e) {
-      // No ambient asset yet — fail silently
-      print('Ambient sound error: $e');
-    }
-  }
-
-  void _stopAmbientSounds() {
-    if (_ambientPlaying) {
-      _ambientPlayer.stop();
-      _ambientPlaying = false;
-    }
+    return null;
   }
 
   @override
   void dispose() {
     _stopPolling();
-    _stopAmbientSounds();
     _httpClient.close();
     _tts?.stop();
     _chimePlayer.dispose();
-    _ambientPlayer.dispose();
     super.dispose();
   }
 }

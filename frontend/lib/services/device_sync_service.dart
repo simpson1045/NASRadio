@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 import 'api_service.dart';
+import 'app_logger.dart';
+import 'tv_mode_service.dart';
 import 'audio_player_service.dart';
 import '../models/song.dart';
 
@@ -65,6 +67,18 @@ class DeviceSyncService extends ChangeNotifier {
   String get targetArtistName => (_targetState['artist_name'] as String?) ?? '';
   int? get targetSongId => (_targetState['song_id'] as num?)?.toInt();
   int? get targetAlbumId => (_targetState['album_id'] as num?)?.toInt();
+  // 'local' / 'audiobook' / ... and the target's "Playing from" text, so the
+  // controller shows a book as a book (Nov 24: it showed the TV PC's Jurassic Park
+  // with the phone's own "simpson1045's Mix" and the music controls).
+  String? get targetSourceType => _targetState['source_type'] as String?;
+  String? get targetSourceName => _targetState['source_name'] as String?;
+  double? get targetSpeed => (_targetState['speed'] as num?)?.toDouble();
+  Duration? _ms(Object? v) => v is num ? Duration(milliseconds: v.toInt()) : null;
+  Duration? get targetLoopA => _ms(_targetState['loop_a_ms']);
+  Duration? get targetLoopB => _ms(_targetState['loop_b_ms']);
+  double? get targetVolume => (_targetState['volume'] as num?)?.toDouble();
+  bool get targetIsBuffering =>
+      _targetState['is_buffering'] == true || _targetState['is_buffering'] == 1;
   bool get targetIsPlaying =>
       _targetState['is_playing'] == true || _targetState['is_playing'] == 1;
   Duration get targetDuration =>
@@ -118,6 +132,7 @@ class DeviceSyncService extends ChangeNotifier {
       'artist_name': targetArtistName,
       'album_id': targetAlbumId,
       'duration': targetDuration.inSeconds,
+      'source_type': targetSourceType ?? 'local',
     });
   }
 
@@ -132,7 +147,12 @@ class DeviceSyncService extends ChangeNotifier {
     _targetSongFetchedId = id;
     _api.getSongDetails(id).then((json) {
       if (_targetSongFetchedId == id) {
-        _targetSong = Song.fromJson(json);
+        // Older servers leave source_type out of /api/song/<id>: use the
+        // type the target relayed.
+        final type = targetSourceType;
+        _targetSong = Song.fromJson(json['source_type'] == null && type != null
+            ? {...json, 'source_type': type}
+            : json);
         notifyListeners();
       }
     }).catchError((_) {/* keep relayed title/artist fallback */});
@@ -218,6 +238,8 @@ class DeviceSyncService extends ChangeNotifier {
       _socket!.emit('device_connect', {
         'device_id': _audioPlayer.deviceId,
         'device_name': _audioPlayer.deviceName,
+        // This app is also this PC's TV screen (TV mode, the TV PC).
+        if (TvModeService.instance.enabled) 'tv_host': TvModeService.instance.playerName,
       });
       notifyListeners();
     });
@@ -320,6 +342,27 @@ class DeviceSyncService extends ChangeNotifier {
         final args = Map<String, dynamic>.from(data['args'] ?? {});
         _audioPlayer.executeRemoteCommand(command, args);
       }
+    });
+
+    // The SERVER asking this app to do something (house_music 'device', the
+    // ADMS tool other Claudes use): playback commands only, accepted without
+    // being in a remote-control session. Nov 29, 2026.
+    _socket!.on('server_command', (data) {
+      final command = (data['command'] ?? '') as String;
+      const allowed = {
+        'play', 'pause', 'toggle_play_pause', 'next', 'previous', 'seek',
+        'skip_by', 'chapter', 'play_audiobook_id',
+      };
+      if (!allowed.contains(command)) return;
+      final args = Map<String, dynamic>.from(data['args'] ?? {});
+      AppLogger.instance.info('🎮 [server-command] $command $args');
+      _audioPlayer.executeRemoteCommand(command, args).whenComplete(() {
+        // Report the new state right away: the sender (house_music
+        // 'device') confirms from /api/devices, which otherwise shows a
+        // report that can be minutes old ("paused" while a book played).
+        Future.delayed(const Duration(milliseconds: 1500),
+            () => _audioPlayer.savePlaybackState(includeFullQueue: false));
+      });
     });
 
     _socket!.on('remote_state_update', (data) {
@@ -539,16 +582,28 @@ class DeviceSyncService extends ChangeNotifier {
   /// Sends state updates to controller or broadcasts sync ticks if leader.
   void onLocalStateChanged() {
     if (_mode == DeviceSyncMode.remoteTarget && _socket?.connected == true) {
+      // A cast is up on this PC's TV screen: the controller mirrors that.
+      if (TvModeService.instance.isActive) {
+        _socket!.emit('remote_state_update', TvModeService.instance.remoteState());
+        return;
+      }
       _socket!.emit('remote_state_update', {
         'song_id': _audioPlayer.currentSong?.id,
         'song_title': _audioPlayer.currentSong?.title,
         'artist_name': _audioPlayer.currentSong?.artistName,
         'album_id': _audioPlayer.currentSong?.albumId,
+        'source_type': _audioPlayer.currentSong?.sourceType,
+        'source_name': _audioPlayer.playingFromDisplay,
         'position_ms': _audioPlayer.position.inMilliseconds,
         'duration_ms': _audioPlayer.duration.inMilliseconds,
         'is_playing': _audioPlayer.isPlaying,
         'is_shuffled': _audioPlayer.isShuffled,
         'repeat_mode': _audioPlayer.repeatMode.name,
+        'is_buffering': _audioPlayer.isBuffering,
+        'speed': _audioPlayer.playbackSpeed,
+        'loop_a_ms': _audioPlayer.loopPointA?.inMilliseconds,
+        'loop_b_ms': _audioPlayer.loopPointB?.inMilliseconds,
+        'volume': _audioPlayer.getVolume(),
       });
     }
   }

@@ -11,6 +11,8 @@ import '../layout_context.dart';
 import '../widgets/desktop_nav_rail.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/update_banner.dart';
+import '../widgets/settings_dialog.dart';
+import '../widgets/phone_menu.dart';
 import '../widgets/app_back_navigator.dart';
 import 'dashboard_screen.dart';
 import 'library_screen.dart';
@@ -35,6 +37,8 @@ class MainNavigationScreenState extends State<MainNavigationScreen>
   /// Push a route into the currently selected section (used by overlays
   /// like Now Playing, which live on the root navigator above the shell).
   static Function(Route<dynamic>)? pushInCurrentTab;
+  /// Opens the phone's ☰ menu (see widgets/phone_menu.dart).
+  static VoidCallback? openMenu;
   int _selectedIndex = 0;
   final List<int> _tabHistory = [0];
   final List<int> _forwardHistory = [];
@@ -44,10 +48,11 @@ class MainNavigationScreenState extends State<MainNavigationScreen>
   // stays put and each section remembers where you were. Sections are
   // created on first visit so startup only loads Home.
   final List<GlobalKey<NavigatorState>> _navKeys = List.generate(
-    5,
+    6,
     (_) => GlobalKey<NavigatorState>(),
   );
   final Set<int> _visitedTabs = {0};
+  final GlobalKey<ScaffoldState> _phoneScaffoldKey = GlobalKey<ScaffoldState>();
 
   // Section switch transition: the stack slides in from the side you're
   // heading (right when moving to a later section, left when going back)
@@ -108,6 +113,7 @@ class MainNavigationScreenState extends State<MainNavigationScreen>
     globalWeatherService.onNewAlert = _handleWeatherAlert;
     MainNavigationScreenState.switchToTab = _selectTab;
     MainNavigationScreenState.pushInCurrentTab = _pushInCurrentTab;
+    MainNavigationScreenState.openMenu = () => _phoneScaffoldKey.currentState?.openDrawer();
     // Mouse/browser back+forward funnel through NavBackController; when there's
     // no pushed route to pop, it walks our bottom-tab history instead.
     NavBackController.onTabBack = () => handleBack();
@@ -129,6 +135,13 @@ class MainNavigationScreenState extends State<MainNavigationScreen>
       FavoritesScreen(
         audioPlayerService: widget.audioPlayerService,
         showMiniPlayer: false,
+      ),
+      // Settings, its own tab (simpson1045, Dec 11): was a gear on Library only.
+      SettingsDialog(
+        apiService: ApiService(),
+        onRescanComplete: () {},
+        audioPlayerService: widget.audioPlayerService,
+        asPage: true,
       ),
     ];
   }
@@ -346,6 +359,8 @@ class MainNavigationScreenState extends State<MainNavigationScreen>
 
   void _dismissAlert() {
     _alertDismissTimer?.cancel();
+    // X = stop the readout too, not just hide the banner (Dec 4, 2026).
+    globalWeatherService.stopAnnouncement();
     setState(() {
       _activeAlert = null;
     });
@@ -467,7 +482,7 @@ class MainNavigationScreenState extends State<MainNavigationScreen>
 
   // Shared tab-switch bookkeeping for both shells (mirrors switchToTab).
   void _onNavSelect(int index) {
-    if (index == 5) {
+    if (index == 6) { // Now Playing: an action, not a tab
       NowPlayingScreen.open(
         context,
         audioPlayerService: widget.audioPlayerService,
@@ -586,6 +601,10 @@ class MainNavigationScreenState extends State<MainNavigationScreen>
   /// Phone shell — the original, untouched.
   Widget _buildMobileShell() {
     return Scaffold(
+      key: _phoneScaffoldKey,
+      // ☰ menu: Settings + the screens behind the Home chips (simpson1045, Dec 11).
+      drawer: PhoneMenuDrawer(audioPlayerService: widget.audioPlayerService),
+      drawerEdgeDragWidth: 24,
       body: SafeArea(
         bottom: false, // Let bottom nav bar handle its own safe area
         child: Column(
@@ -605,12 +624,14 @@ class MainNavigationScreenState extends State<MainNavigationScreen>
           final hasSong = widget.audioPlayerService.currentSong != null;
 
           return BottomNavigationBar(
+            // Six items: Settings lives in the ☰ menu on phones. Bar item 5
+            // is Now Playing (nav index 6).
             currentIndex: _selectedIndex < 5 ? _selectedIndex : 0,
             type: BottomNavigationBarType.fixed,
             backgroundColor: const Color(0xFF0d1b2a),
             selectedItemColor: const Color(0xFF00d4ff),
             unselectedItemColor: Colors.white54,
-            onTap: _onNavSelect,
+            onTap: (i) => _onNavSelect(i == 5 ? 6 : i),
             items: [
               const BottomNavigationBarItem(
                 icon: Icon(Icons.home),

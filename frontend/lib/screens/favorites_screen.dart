@@ -5,6 +5,7 @@ import '../models/album.dart';
 import '../models/song.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_service.dart';
+import '../widgets/phone_menu.dart';
 import '../widgets/music_context_menu.dart';
 import 'artist_detail_screen.dart';
 import 'album_detail_screen.dart';
@@ -373,6 +374,7 @@ class _FavoritesScreenState extends State<FavoritesScreen>
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        leading: phoneMenuLeading(context),
         title: const Text('Your Favorites'),
         backgroundColor: const Color(0xFF0d1b2a),
         actions: [
@@ -500,6 +502,7 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                 ? MusicContextMenu(
                     itemType: 'song',
                     itemId: song.id,
+                    song: song,
                     itemName: song.title,
                     onFavoriteChanged: _loadFavorites,
                     audioPlayerService: widget.audioPlayerService,
@@ -511,6 +514,7 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                       MusicContextMenu(
                         itemType: 'song',
                         itemId: song.id,
+                        song: song,
                         itemName: song.title,
                         onFavoriteChanged: _loadFavorites,
                         audioPlayerService: widget.audioPlayerService,
@@ -557,7 +561,7 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                 ? ClipRRect(
                     borderRadius: BorderRadius.circular(4),
                     child: CachedNetworkImage(
-                      imageUrl: _apiService.getArtworkUrl(album.id),
+                      imageUrl: _apiService.getArtworkUrl(album.id, fit: 50),
                       width: 50,
                       memCacheWidth: 100,
                       height: 50,

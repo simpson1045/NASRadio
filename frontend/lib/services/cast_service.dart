@@ -1265,6 +1265,10 @@ class CastService extends ChangeNotifier {
   //    file extension, defaulting to audio/flac.
   String _mimeForStream(Song song, String quality, bool isPodcast) {
     if (song.isStation) return 'audio/mpeg'; // most Icecast/Shoutcast = MP3
+    // Audiobooks stream as-is at every quality (.m4b = AAC in MP4).
+    if (song.isAudiobook) {
+      return song.fileFormat == 'MP3' ? 'audio/mpeg' : 'audio/mp4';
+    }
     if (isPodcast) return 'audio/mpeg';
     if (quality != 'lossless') return 'audio/mpeg';
     switch (song.fileFormat) {

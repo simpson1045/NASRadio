@@ -1,4 +1,4 @@
-// NASRadio TV: the cast screen as a full-screen app on ELKO (4K, 120 Hz).
+// NASRadio TV: the cast screen as a full-screen app on the TV PC (4K, 120 Hz).
 // It only hosts the page. /cast/tv.html is served by the NASRadio backend:
 // the same receiver the C2 casts, with caf_local.js in place of Google's SDK,
 // so the two screens can't drift apart. The backend drives it like a
@@ -12,7 +12,7 @@ const { MpvController } = require('./mpv');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 // nasradio-tv.json next to the .exe (installed copy) or this file (dev):
-// {"server": "http://192.168.1.50:5002", "player": "ELKO"}. The player key
+// {"server": "http://192.168.1.50:5002", "player": "TV"}. The player key
 // sits beside it in player.key (copied from the backend's data/tv_player_key)
 // so the config itself holds no secret.
 function loadConfig() {
@@ -28,11 +28,11 @@ function loadConfig() {
 }
 
 // Lay the page out at the C2's size. Google Cast on the C2 lays the receiver
-// out at 1280x720 CSS px (dpr 1.5); ELKO's 4K screen at Windows' 200-225%
+// out at 1280x720 CSS px (dpr 1.5); the TV PC's 4K screen at Windows' 200-225%
 // scaling gave the same page 1920x1080 or 1707x960, so everything was 2/3
 // the size of the Cast screen (Nov 14, 2026). Page zoom = screen / 1280x720
-// makes ELKO match the C2 exactly; the extra pixels go to sharpness
-// (dpr 3), not to a smaller layout. Re-fit whenever ELKO's display or
+// makes the TV PC match the C2 exactly; the extra pixels go to sharpness
+// (dpr 3), not to a smaller layout. Re-fit whenever the TV PC's display or
 // scaling changes (house_elko switches DENON-AVR / LG TV outputs).
 const LAYOUT_W = 1280;
 const LAYOUT_H = 720;
@@ -76,8 +76,8 @@ if (!app.requestSingleInstanceLock()) {
     app.on('will-quit', () => mpv.stop());
 
     const url = `${cfg.server.replace(/\/$/, '')}/cast/tv.html`
-      + `?player=${encodeURIComponent(cfg.player || 'ELKO')}&key=${encodeURIComponent(cfg.key)}`;
-    // Hidden until a cast starts: an open app must never cover ELKO's
+      + `?player=${encodeURIComponent(cfg.player || 'TV')}&key=${encodeURIComponent(cfg.key)}`;
+    // Hidden until a cast starts: an open app must never cover the TV PC's
     // desktop (or a full-screen NASRadio window) on its own.
     win = new BrowserWindow({
       show: false,

@@ -164,19 +164,28 @@ class GenreFetcher:
             return _top_genres(a)
         return None
 
-    def find_release_group(self, artist, title):
-        """Name search for albums with no MBID. -> (rg_mbid, genres) or (None, None)"""
+    def find_release_group(self, artist, title, track_count=None):
+        """Name search for albums with no MBID. -> (rg_mbid, genres) or (None, None)
+
+        An album and its title-track single score the same 100; taking the
+        first hit linked 171 full albums to singles (Off The Wall -> the 1980
+        7-inch, Master of Puppets, Tusk...; found Dec 7, 2026). 5+ tracks:
+        ask for the album first, any type only as a fallback."""
         def term(s):
             s = (s or "").replace('"', "").strip()
             return f'"{s}"' if " " in s else s
-        q = f"artist:{term(artist)} AND releasegroup:{term(title)}"
-        status, data = _mb_get("release-group", {"query": q, "limit": 3})
-        if status != 200:
-            return None, None
-        for rg in data.get("release-groups") or []:
-            if int(rg.get("score", 0)) >= 90:
-                g, _src, rgid = self.genres_for_album_mbid(rg["id"])
-                return rgid or rg["id"], g
+        base = f"artist:{term(artist)} AND releasegroup:{term(title)}"
+        queries = [base]
+        if track_count is None or track_count >= 5:
+            queries = [f"{base} AND primarytype:album", base]
+        for q in queries:
+            status, data = _mb_get("release-group", {"query": q, "limit": 3})
+            if status != 200:
+                return None, None
+            for rg in data.get("release-groups") or []:
+                if int(rg.get("score", 0)) >= 90:
+                    g, _src, rgid = self.genres_for_album_mbid(rg["id"])
+                    return rgid or rg["id"], g
         return None, None
 
     # ---- passes -------------------------------------------------------------
@@ -230,7 +239,8 @@ class GenreFetcher:
         if only_missing:
             where += " AND al.genres_fetched_at IS NULL"
         rows = self._rows(
-            f"SELECT al.id, al.title, al.mbid, al.release_group_mbid, ar.name AS artist "
+            f"SELECT al.id, al.title, al.mbid, al.release_group_mbid, ar.name AS artist, "
+            f"(SELECT count(*) FROM songs s WHERE s.album_id = al.id) AS n "
             f"FROM albums al JOIN artists ar ON ar.id = al.artist_id WHERE {where} ORDER BY ar.name, al.title"
         )
         total = len(rows)
@@ -243,7 +253,7 @@ class GenreFetcher:
             if key:
                 genres, source, rgid = self.genres_for_album_mbid(key)
             if genres is None and not key:
-                rgid, genres = self.find_release_group(r["artist"], r["title"])
+                rgid, genres = self.find_release_group(r["artist"], r["title"], r["n"])
                 source = "release_group" if genres else ("none" if rgid else "error")
             if source == "error":
                 self.failed += 1

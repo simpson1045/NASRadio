@@ -36,7 +36,7 @@ class _MiniPlayerState extends State<MiniPlayer> {
     super.initState();
     // Rebuilds on real state changes only (song, play/pause, favorites...).
     // The per-frame progress lives in _MiniProgressBar: this whole widget
-    // used to setState every frame forever, ~23% GPU on FRAMEWORK.
+    // used to setState every frame forever, ~23% GPU on the laptop.
     widget.audioPlayerService.addListener(_onAudioStateChanged);
   }
 
@@ -436,7 +436,7 @@ class _MiniPlayerState extends State<MiniPlayer> {
 /// Desktop: a 12.5 Hz Timer, no sparks. On Windows every frame re-draws and
 /// re-presents the WHOLE window, and a vsync Ticker asks for a frame 60 times
 /// a second for as long as a song plays, on every screen: that was ~33% of a
-/// core on FRAMEWORK's raster thread (Nov 9), with heat and whole-machine
+/// core on the laptop's raster thread (Nov 9), with heat and whole-machine
 /// stalls. The bar moves ~10 px a second, so 12.5 updates look the same.
 /// Phone: the per-frame ticker + sparks as before. Either way it runs only
 /// while a song is actually playing and stops when the app can't be seen

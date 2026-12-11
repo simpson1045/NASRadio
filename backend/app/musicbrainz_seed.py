@@ -491,14 +491,21 @@ def rg_releases():
             # "which master is this" signal); labels for the .nfo check.
             offset = 0
             while True:
-                resp = requests.get(
-                    "https://musicbrainz.org/ws/2/release",
-                    params={"release-group": rgid, "limit": "100",
-                            "offset": str(offset), "fmt": "json",
-                            "inc": "media+recordings+labels"},
-                    headers={"User-Agent": user_agent()},
-                    timeout=20,
-                )
+                # Retry MusicBrainz's 503/429 load shedding like _mb_get:
+                # one-shot, a busy moment left the import panel empty
+                # (Dec 3, 2026).
+                for attempt in range(6):
+                    resp = requests.get(
+                        "https://musicbrainz.org/ws/2/release",
+                        params={"release-group": rgid, "limit": "100",
+                                "offset": str(offset), "fmt": "json",
+                                "inc": "media+recordings+labels"},
+                        headers={"User-Agent": user_agent()},
+                        timeout=20,
+                    )
+                    if resp.status_code not in (429, 503):
+                        break
+                    time.sleep(min(1.5 + attempt, 5.0))
                 resp.raise_for_status()
                 payload = resp.json()
                 page = payload.get("releases", [])
@@ -528,6 +535,13 @@ def rg_releases():
                 "labels": sorted({(li.get("label") or {}).get("name")
                                   for li in (r.get("label-info") or [])
                                   if (li.get("label") or {}).get("name")}),
+                # The strongest "which pressing" clue a rip carries
+                # (release_match: WPCR-13903 = Bad Company's 2010 JP CD).
+                "catalog_numbers": sorted({li.get("catalog-number")
+                                           for li in (r.get("label-info") or [])
+                                           if li.get("catalog-number")}),
+                # Matched against tags / .cue CATALOG / the back-cover scan.
+                "barcode": r.get("barcode") or "",
             })
         # Newest-dated first; undated sink to the bottom.
         releases.sort(key=lambda r: r["date"] or "0000", reverse=True)
@@ -536,10 +550,12 @@ def rg_releases():
     out = {"success": True, "count": len(releases)}
     if real:
         import copy
-        from app.release_match import analyze_folder, score_releases
+        from app.release_match import analyze_folder, score_releases, toc_release_ids
         try:
             scored = copy.deepcopy(releases)
-            out["match"] = score_releases(scored, analyze_folder(real))
+            facts = analyze_folder(real)
+            facts["toc_release_ids"] = toc_release_ids(facts.get("toc"))
+            out["match"] = score_releases(scored, facts)
             releases = scored
         except Exception as e:
             out["match_error"] = str(e)[:200]
@@ -560,9 +576,16 @@ def import_folder_facts():
     if not real or not os.path.isdir(real) or not any(
             real == r or real.startswith(r + "/") for r in ALLOWED_FOLDER_ROOTS):
         return jsonify({"error": "path must be a folder under /downloads or /music"}), 400
-    from app.release_match import analyze_folder, AUDIO_EXTENSIONS
+    from app.release_match import analyze_folder, AUDIO_EXTENSIONS, _codes_from_scans
+    # Read the cover scans in the background now, so the release list
+    # (rg-releases, 45 s app timeout) finds them cached a moment later.
     try:
-        facts = analyze_folder(real)
+        import eventlet
+        eventlet.spawn_n(_codes_from_scans, real)
+    except Exception:
+        pass
+    try:
+        facts = analyze_folder(real, scans=False)
     except Exception as e:
         return jsonify({"error": f"Couldn't read the files: {str(e)[:200]}"}), 500
     lengths = facts.get("lengths") or []

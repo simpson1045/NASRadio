@@ -1,4 +1,5 @@
 from flask import Blueprint, jsonify, send_file, request, Response, stream_with_context, redirect, g
+from werkzeug.http import http_date, parse_date
 from app.models import Database
 from app import auth
 from app.config import Config
@@ -560,6 +561,33 @@ APP_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def get_db():
     """Get database instance"""
     return Database(config.DATABASE_URL)
+
+
+# Already-compressed formats: always served as-is, never converted (they're
+# small to begin with, and re-encoding lossy audio only loses quality). One
+# list for streaming AND download-prepare, so the two can't drift apart again
+# (.m4b audiobooks were missing from prepare, Nov 24, 2026).
+PASSTHROUGH_EXTS = {".mp3", ".m4a", ".m4b", ".aac", ".opus", ".ogg", ".oga"}
+
+
+def _is_audiobook(song_id):
+    """Audiobooks (source_type='audiobook') skip the music-only side effects:
+    play counts / history / Last.fm, waveforms (decoding a 7-hour book), and
+    lyric lookups. Checked server-side so every client version is covered."""
+    try:
+        conn = get_db().get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT source_type FROM songs WHERE id = %s", (song_id,))
+            row = cur.fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return False
+        value = row["source_type"] if isinstance(row, dict) else row[0]
+        return value == "audiobook"
+    except Exception:
+        return False
 
 
 # Short-lived cache of sidecar (Essentia / transcode) health so that
@@ -2365,6 +2393,9 @@ def prepare_download(song_id):
     conn.close()
     if not row:
         return jsonify({"status": "missing"}), 404
+    # Already small: fetch the original, no transcode-service round trip.
+    if os.path.splitext(row["file_path"] or "")[1].lower() in PASSTHROUGH_EXTS:
+        return jsonify({"status": "passthrough", "quality": "lossless"})
 
     _, _, cache_file, _, _ = _get_transcode_paths(song_id, fmt)
     try:
@@ -2549,7 +2580,7 @@ def stream_song(song_id):
     # absorbs the same hiccup).
     _serving_sidecar = False
     # quality=bitstream: the untouched original for passthrough renderers
-    # (ELKO's mpv / a Shield) that hand Dolby bitstreams to the AVR.
+    # (the TV PC's mpv / a Shield) that hand Dolby bitstreams to the AVR.
     # TrueHD otherwise: nothing else here can play it (the TV's Cast player,
     # phones, media_kit), so serve the DD+ 5.1 Cast sidecar, or a lossy
     # transcode until the sidecar exists.
@@ -2579,7 +2610,7 @@ def stream_song(song_id):
     # an OPUS/MP3/AAC/M4A/OGG file to lossy AAC is pointless (already small,
     # and generation-loss isn't worth the CPU/latency). Lossless inputs still
     # go through transcode for the bandwidth savings.
-    _passthrough_compressed = {".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga"}
+    _passthrough_compressed = PASSTHROUGH_EXTS
     _stream_ext = os.path.splitext(file_path)[1].lower()
 
     if quality != "lossless" and _stream_ext not in _passthrough_compressed:
@@ -2621,6 +2652,7 @@ def stream_song(song_id):
         ".wav": "audio/wav",
         ".aac": "audio/aac",
         ".m4a": "audio/mp4",
+        ".m4b": "audio/mp4",  # audiobooks
         ".ogg": "audio/ogg",
         ".opus": "audio/opus",
         ".wma": "audio/x-ms-wma",
@@ -3574,16 +3606,22 @@ def get_stats():
     conn = db.get_connection()
     cursor = db.get_cursor(conn)
 
-    cursor.execute("SELECT COUNT(*) as count FROM artists")
+    # Music library only: podcast episodes and audiobooks (and the artist /
+    # album rows they hang off) used to count as music here.
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM artists WHERE EXISTS (SELECT 1 FROM songs "
+        "WHERE songs.artist_id = artists.id AND songs.source_type = 'local')")
     artist_count = cursor.fetchone()["count"]
 
-    cursor.execute(f"SELECT COUNT(DISTINCT {_ALBUM_UNIT_SQL}) as count FROM albums")
+    cursor.execute(
+        f"SELECT COUNT(DISTINCT {_ALBUM_UNIT_SQL}) as count FROM albums WHERE EXISTS "
+        "(SELECT 1 FROM songs WHERE songs.album_id = albums.id AND songs.source_type = 'local')")
     album_count = cursor.fetchone()["count"]
 
-    cursor.execute("SELECT COUNT(*) as count FROM songs")
+    cursor.execute("SELECT COUNT(*) as count FROM songs WHERE source_type = 'local'")
     song_count = cursor.fetchone()["count"]
 
-    cursor.execute("SELECT SUM(duration) as total FROM songs")
+    cursor.execute("SELECT SUM(duration) as total FROM songs WHERE source_type = 'local'")
     total_duration = cursor.fetchone()["total"] or 0
 
     conn.close()
@@ -3696,12 +3734,51 @@ def get_albums_without_artwork():
         conn.close()
 
 
+def _stat_file(path):
+    try:
+        st = os.stat(path)
+        return st.st_mtime, st.st_size
+    except OSError:
+        return None
+
+
+def _read_file(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _exists_off_hub(path):
+    """os.path.exists on a tpool thread: on a stalled disk (ZFS txg_sync on
+    the full SMR pool) even a stat can take seconds."""
+    return eventlet.tpool.execute(os.path.exists, path)
+
+
 def _send_image(path, mimetype):
     """Image responses revalidate on every load. The cast receiver and the
     phone hit the same URL per album/artist forever, so a changed cover
-    stayed stale until the TV's browser felt like refetching. max_age=0 +
-    conditional gives a cheap 304 when nothing changed."""
-    resp = send_file(path, mimetype=mimetype, max_age=0, conditional=True)
+    stayed stale until the TV's browser felt like refetching. no-cache +
+    ETag / Last-Modified gives a cheap 304 when nothing changed.
+
+    Stat and read happen on tpool threads, NOT the eventlet hub. Until Nov
+    27, 2026 this was send_file() on the hub: with the disk stalled, every
+    cover in a Library grid froze the WHOLE backend (health 38 s, artists
+    22.7 s, playlists timing out at 90 s). Streams were moved off the hub
+    long ago; images never were."""
+    st = eventlet.tpool.execute(_stat_file, path)
+    if st is None:
+        return jsonify({"error": "Image file not found"}), 404
+    mtime, size = st
+    etag = f'"img-{int(mtime)}-{size}"'
+    last_modified = http_date(mtime)
+    since = request.headers.get("If-Modified-Since")
+    if request.headers.get("If-None-Match") == etag or (
+            since and (parse_date(since) or 0) and
+            parse_date(since).timestamp() >= int(mtime)):
+        resp = Response(status=304)
+    else:
+        resp = Response(eventlet.tpool.execute(_read_file, path), mimetype=mimetype)
+    resp.headers["ETag"] = etag
+    resp.headers["Last-Modified"] = last_modified
     resp.headers["Cache-Control"] = "no-cache"
     return resp
 
@@ -3717,9 +3794,46 @@ def _cast_refresh(album_id=None, artist_id=None):
         print(f"📺 cast artwork refresh skipped: {e}")
 
 
+def _ensure_thumb(artwork_path, thumb_path):
+    """Make the 300 px thumbnail if it's missing or older than the original.
+    Runs on a tpool thread (see get_artwork)."""
+    from PIL import Image
+    os.makedirs(os.path.dirname(thumb_path), exist_ok=True)
+    if not os.path.exists(thumb_path) or os.path.getmtime(thumb_path) < os.path.getmtime(artwork_path):
+        img = Image.open(artwork_path)
+        img.thumbnail((300, 300), Image.Resampling.LANCZOS)
+        img.save(thumb_path, "JPEG", quality=80)
+
+
+# Sized copies for the app (Dec 2026): covers are being upgraded to official
+# 3000-4000 px digital art, which is ~64 MB decoded on a phone. Lists ask for
+# thumb, Now Playing for the size its screen needs, the 4K TV for the original.
+_ART_SIZES = {"600": 600, "1200": 1200, "2000": 2000}
+
+
+def _ensure_sized(artwork_path, px, out_path):
+    """Path to serve for a <= px request: a cached copy (made if missing or
+    older than the original), or the original itself when it's already that
+    small (no upscaling, no duplicate file). Runs on a tpool thread."""
+    from PIL import Image
+    if os.path.exists(out_path) and os.path.getmtime(out_path) >= os.path.getmtime(artwork_path):
+        return out_path
+    with Image.open(artwork_path) as img:
+        if max(img.size) <= px:
+            return artwork_path
+        img = img.convert("RGB") if img.mode not in ("RGB", "L") else img
+        img.thumbnail((px, px), Image.Resampling.LANCZOS)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        tmp = out_path + ".tmp"
+        img.save(tmp, "JPEG", quality=88, optimize=True)
+        os.replace(tmp, out_path)
+    return out_path
+
+
 @api.route("/api/artwork/<int:album_id>", methods=["GET"])
 def get_artwork(album_id):
-    """Get album artwork. Use ?size=thumb for 300px thumbnail, default returns full res."""
+    """Get album artwork. ?size=thumb (300 px), 600, 1200 or 2000 for a copy
+    no bigger than that; no size returns the original."""
     db = get_db()
     conn = db.get_connection()
     cursor = db.get_cursor(conn)
@@ -3743,7 +3857,7 @@ def get_artwork(album_id):
     else:
         artwork_path = os.path.join(APP_BASE_DIR, "artwork", db_path)
 
-    if not os.path.exists(artwork_path):
+    if not _exists_off_hub(artwork_path):
         if os.path.exists(default_placeholder):
             return _send_image(default_placeholder, mimetype="image/png")
         return jsonify({"error": "Artwork file not found"}), 404
@@ -3751,20 +3865,28 @@ def get_artwork(album_id):
     # Serve thumbnail if requested (for lists/grids)
     size = request.args.get("size", "")
     if size == "thumb":
-        from PIL import Image
-        from io import BytesIO
         thumb_cache_dir = os.path.join(APP_BASE_DIR, "artwork", "thumbs")
-        os.makedirs(thumb_cache_dir, exist_ok=True)
         thumb_filename = f"thumb_{os.path.basename(artwork_path)}"
         thumb_path = os.path.join(thumb_cache_dir, thumb_filename)
-
-        # Generate thumbnail if it doesn't exist or is older than the original
-        if not os.path.exists(thumb_path) or os.path.getmtime(thumb_path) < os.path.getmtime(artwork_path):
-            img = Image.open(artwork_path)
-            img.thumbnail((300, 300), Image.Resampling.LANCZOS)
-            img.save(thumb_path, "JPEG", quality=80)
-
+        # Check / (re)build the 300 px thumbnail on a tpool thread (disk +
+        # PIL work), never on the hub.
+        try:
+            eventlet.tpool.execute(_ensure_thumb, artwork_path, thumb_path)
+        except Exception as e:
+            print(f"⚠️ [artwork] thumbnail for album {album_id} failed: {e}")
+            return _send_image(artwork_path, mimetype="image/jpeg")
         return _send_image(thumb_path, mimetype="image/jpeg")
+
+    px = _ART_SIZES.get(size)
+    if px:
+        sized_path = os.path.join(APP_BASE_DIR, "artwork", "sized", str(px),
+                                  os.path.basename(artwork_path))
+        try:
+            serve_path = eventlet.tpool.execute(_ensure_sized, artwork_path, px, sized_path)
+        except Exception as e:
+            print(f"⚠️ [artwork] {px}px copy for album {album_id} failed: {e}")
+            serve_path = artwork_path
+        return _send_image(serve_path, mimetype="image/jpeg")
 
     return _send_image(artwork_path, mimetype="image/jpeg")
 
@@ -3786,7 +3908,7 @@ def get_artist_image(artist_id):
     # Use absolute path
     image_path = os.path.join(APP_BASE_DIR, "artist_images", row["image_path"])
 
-    if not os.path.exists(image_path):
+    if not _exists_off_hub(image_path):
         return jsonify({"error": "Image file not found"}), 404
 
     return _send_image(image_path, mimetype="image/jpeg")
@@ -3981,6 +4103,9 @@ def get_waveform(song_id):
     """Get waveform data for a song"""
     from app.waveform import WaveformGenerator
 
+    if _is_audiobook(song_id):
+        return jsonify({"status": "ready", "waveform": [0.5] * 200})
+
     db = get_db()
     conn = db.get_connection()
     cursor = db.get_cursor(conn)
@@ -4167,6 +4292,8 @@ def track_play():
 
     if not song_id:
         return jsonify({"error": "song_id is required"}), 400
+    if _is_audiobook(song_id):
+        return jsonify({"success": True, "skipped": "audiobook"})
 
     analytics = Analytics()
     result = analytics.track_play_start(song_id)
@@ -4233,6 +4360,8 @@ def track_complete():
 
     if not song_id:
         return jsonify({"error": "song_id is required"}), 400
+    if _is_audiobook(song_id):
+        return jsonify({"success": True, "skipped": "audiobook"})
 
     analytics = Analytics()
     result = analytics.track_play_complete(song_id, completion_percentage)
@@ -4353,7 +4482,7 @@ def get_song(song_id):
         SELECT songs.id, songs.title, songs.artist_id, songs.album_id, songs.track_number, 
                songs.disc_number, songs.duration, songs.file_path, songs.file_size, songs.bitrate,
                songs.is_explicit, songs.is_hdcd, songs.audio_codec, songs.audio_channels, songs.is_atmos,
-               songs.spectral_cutoff_hz, songs.transcode_suspect,
+               songs.spectral_cutoff_hz, songs.transcode_suspect, songs.source_type,
                artists.name as artist_name, albums.title as album_title
         FROM songs
         JOIN artists ON songs.artist_id = artists.id
@@ -6269,7 +6398,8 @@ def search_artwork(album_id):
     # Get album info including MBID
     cursor.execute(
         """
-        SELECT albums.title, albums.mbid, artists.name as artist_name
+        SELECT albums.title, albums.mbid, artists.name as artist_name,
+               (SELECT COUNT(*) FROM songs WHERE songs.album_id = albums.id) AS track_count
         FROM albums
         JOIN artists ON albums.artist_id = artists.id
         WHERE albums.id = %s
@@ -6353,6 +6483,23 @@ def search_artwork(album_id):
                         "quality_score": 0,
                         "artwork_url": thumb,
                     })
+
+        # Apple's catalog: official digital masters, often 3000 px. Replaces
+        # what Spotify used to give (its API needs Premium now, Dec 2026).
+        for ap in searcher.search_itunes_covers(
+            album["artist_name"], album["title"], album.get("track_count")
+        ):
+            results.append({
+                "release_id": "url:" + ap["url"],
+                "title": f"Apple Music: {ap['name']}",
+                "artist": ap["artist"],
+                "year": ap["year"],
+                "format": "Apple Music (digital)",
+                "country_date": None,
+                "confidence": min(95, 50 + ap["score"] // 2),
+                "quality_score": 0,
+                "artwork_url": ap["preview"],
+            })
 
         spotify_cover = searcher.search_spotify_cover(
             album["artist_name"], album["title"]
@@ -8095,6 +8242,13 @@ def _skip_import_folder(item_path):
     return False
 
 
+def _cue_image_names(folder):
+    """Whole-album images a single-FILE .cue describes (one rule, shared
+    with release matching: release_match.cue_image_names)."""
+    from app.release_match import cue_image_names
+    return cue_image_names(folder)
+
+
 @api.route("/api/imports/pending", methods=["GET"])
 def get_pending_imports():
     """Get list of folders in downloads ready for import"""
@@ -8154,6 +8308,15 @@ def get_pending_imports():
                             cue_files.append(file_path)
                         total_size += os.path.getsize(file_path)
 
+                # Already split: the folder has the tracks AND the original
+                # image + .cue. Count (and match on) the tracks only; the
+                # import skips the image the same way (cue_source_files).
+                cue_images = _cue_image_names(item_path) if cue_files else set()
+                split_tracks = [a for a in audio_files if a.lower() not in cue_images]
+                cue_already_split = bool(cue_images) and len(split_tracks) > len(cue_images)
+                if cue_already_split:
+                    audio_files = split_tracks
+
                 # Analyze multi-disc structure
                 multi_disc_info = analyze_multi_disc_structure(
                     item_path, cue_files, audio_files
@@ -8161,7 +8324,9 @@ def get_pending_imports():
 
                 # Detect CUE splitting needs
                 # needs_cue_split if: has CUE files AND audio count matches CUE count (not yet split)
-                if (
+                if cue_already_split:
+                    needs_cue_split = False
+                elif (
                     multi_disc_info["is_multi_disc"]
                     and multi_disc_info["disc_type"] == "cue_pairs"
                 ):
@@ -8183,6 +8348,7 @@ def get_pending_imports():
                             "has_cue": len(cue_files) > 0,
                             "cue_files": cue_files,
                             "needs_cue_split": needs_cue_split,
+                            "cue_image_skipped": sorted(cue_images) if cue_already_split else [],
                             "multi_disc_info": multi_disc_info,
                         }
                     )
@@ -8234,13 +8400,24 @@ def get_pending_imports():
                             cue_files.append(file_path)
                         total_size += os.path.getsize(file_path)
 
+                # Already split: the folder has the tracks AND the original
+                # image + .cue. Count (and match on) the tracks only; the
+                # import skips the image the same way (cue_source_files).
+                cue_images = _cue_image_names(item_path) if cue_files else set()
+                split_tracks = [a for a in audio_files if a.lower() not in cue_images]
+                cue_already_split = bool(cue_images) and len(split_tracks) > len(cue_images)
+                if cue_already_split:
+                    audio_files = split_tracks
+
                 # Analyze multi-disc structure
                 multi_disc_info = analyze_multi_disc_structure(
                     item_path, cue_files, audio_files
                 )
 
                 # Detect CUE splitting needs
-                if (
+                if cue_already_split:
+                    needs_cue_split = False
+                elif (
                     multi_disc_info["is_multi_disc"]
                     and multi_disc_info["disc_type"] == "cue_pairs"
                 ):
@@ -8262,6 +8439,7 @@ def get_pending_imports():
                             "has_cue": len(cue_files) > 0,
                             "cue_files": cue_files,
                             "needs_cue_split": needs_cue_split,
+                            "cue_image_skipped": sorted(cue_images) if cue_already_split else [],
                             "multi_disc_info": multi_disc_info,
                         }
                     )
@@ -10619,7 +10797,11 @@ def remove_song_from_playlist(playlist_id):
     if not song_id:
         return jsonify({"error": "song_id is required"}), 400
 
-    result = playlists_manager.remove_song(playlist_id, song_id)
+    position = data.get("position")
+    if position is not None and not isinstance(position, int):
+        return jsonify({"error": "position must be an integer"}), 400
+
+    result = playlists_manager.remove_song(playlist_id, song_id, position)
 
     if result["success"]:
         safe_emit(
@@ -10945,6 +11127,41 @@ def save_playback_state(device_id):
         conn.close()
 
 
+# Commands the server may send to any CONNECTED NASRadio app (event
+# 'server_command', handled by DeviceSyncService). Playback only: nothing
+# else on the device can be touched this way. Nov 29, 2026: another Claude,
+# asked to press play on simpson1045's book in the TV PC's desktop app, could only cast
+# instead; now it (or anything with a full login) can press play on any app.
+SERVER_COMMANDS = {"play", "pause", "toggle_play_pause", "next", "previous",
+                   "seek", "skip_by", "chapter", "play_audiobook_id"}
+
+
+@api.route("/api/devices/<device_id>/command", methods=["POST"])
+def device_command(device_id):
+    """{command, args}: e.g. {"command": "play"}, {"command": "skip_by",
+    "args": {"seconds": -10}}, {"command": "chapter", "args": {"action":
+    "restart"}}, {"command": "seek", "args": {"position_ms": 4800000}},
+    {"command": "play_audiobook_id", "args": {"id": 53241}}."""
+    from app.device_sync import connected_devices
+    from app.extensions import socketio
+    data = request.get_json(silent=True) or {}
+    cmd = (data.get("command") or "").strip()
+    args = data.get("args") or {}
+    if cmd not in SERVER_COMMANDS:
+        return jsonify({"error": f"unknown command '{cmd}'",
+                        "commands": sorted(SERVER_COMMANDS)}), 400
+    if not isinstance(args, dict):
+        return jsonify({"error": "args must be an object"}), 400
+    dev = connected_devices.get(device_id)
+    if not dev:
+        return jsonify({"error": "that device isn't connected (NASRadio isn't open there)",
+                        "connected": [d.get("device_name") for d in connected_devices.values()]}), 409
+    socketio.emit("server_command", {"command": cmd, "args": args},
+                  room=f"device:{device_id}")
+    print(f"🎮[server-command] {cmd} {args} -> {dev.get('device_name')} ({device_id[:8]})")
+    return jsonify({"ok": True, "device": dev.get("device_name"), "command": cmd})
+
+
 @api.route("/api/devices", methods=["GET"])
 def get_devices():
     """Get all registered devices with enriched playback info"""
@@ -11025,6 +11242,8 @@ def get_lyrics(song_id):
     10s external request would drain the pool under rapid song
     changes (e.g. Chromecast flipping tracks).
     """
+    if _is_audiobook(song_id):
+        return jsonify({"success": False, "error": "No lyrics found"})
     db = get_db()
     conn = db.get_connection()
     cursor = db.get_cursor(conn)
@@ -12955,7 +13174,22 @@ def search_musicbrainz():
     def _mb_release_group_search(q):
         encoded_query = quote(q)
         url = f"https://musicbrainz.org/ws/2/release-group?query={encoded_query}&limit=10&fmt=json"
-        return mb_requests.get(url, headers=headers, timeout=25)
+        # MusicBrainz sheds load with 503 (and 429) when this server's other
+        # lookups (original-year filler, genres) share its 1 request/second;
+        # its advice is to retry after about a second. One-shot, the import
+        # screen got "No matches yet" (Dec 3, 2026: Bee Gees Number Ones,
+        # Bad Company Straight Shooter). Same retry shape as _mb_get.
+        r = None
+        for attempt in range(6):
+            r = mb_requests.get(url, headers=headers, timeout=25)
+            if r.status_code not in (429, 503):
+                return r
+            try:
+                pause = float(r.headers.get("Retry-After") or 0) or min(1.5 + attempt, 5.0)
+            except ValueError:
+                pause = min(1.5 + attempt, 5.0)
+            time.sleep(pause)
+        return r
 
     try:
         response = _mb_release_group_search(query)
@@ -14156,6 +14390,57 @@ def _relink_missing_playlist_songs(user_id=None, artist_hint=None):
         conn.close()
 
 
+def _record_release_years(album_id, mbid):
+    """Background, after an import linked to MusicBrainz: record which
+    release this copy is and both of its years. Until Dec 3, 2026 the import
+    kept only the form's year and the picked id in albums.mbid, so Bad
+    Company's 2010 Japanese mini-LP CD (WPCR-13903) of Straight Shooter
+    (1975) had no original_year / release group and the album page couldn't
+    say "1975 · Remastered 2010". Now: year = this release's year,
+    original_year = the release group's first release, plus mb_release_id /
+    release_group_mbid. A release-group id (no single release picked) sets
+    only the group and the original year."""
+    def _y(d):
+        y = (d or "")[:4]
+        return int(y) if y.isdigit() else None
+
+    try:
+        from app.genre_fetcher import _mb_get
+        rel_id = rg_id = rel_year = orig = None
+        status, rel = _mb_get(f"release/{mbid}", {"inc": "release-groups"})
+        if status == 200 and rel:
+            rel_id, rel_year = mbid, _y(rel.get("date"))
+            rg = rel.get("release-group") or {}
+            rg_id, orig = rg.get("id"), _y(rg.get("first-release-date"))
+        else:
+            status, rg = _mb_get(f"release-group/{mbid}")
+            if status == 200 and rg:
+                rg_id, orig = mbid, _y(rg.get("first-release-date"))
+        if not (rel_id or rg_id):
+            print(f"🎼 [release-years] album {album_id}: {mbid} not found on MusicBrainz")
+            return
+        db = get_db()
+        conn = db.get_connection()
+        try:
+            cur = db.get_cursor(conn)
+            cur.execute(
+                """UPDATE albums SET mb_release_id = COALESCE(%s, mb_release_id),
+                          release_group_mbid = COALESCE(%s, release_group_mbid),
+                          original_year = COALESCE(%s, original_year),
+                          original_year_checked_at = CASE WHEN %s::int IS NOT NULL
+                                                          THEN NOW() ELSE original_year_checked_at END,
+                          year = COALESCE(%s, year)
+                    WHERE id = %s""",
+                (rel_id, rg_id, orig, orig, rel_year, album_id))
+            conn.commit()
+        finally:
+            conn.close()
+        print(f"🎼 [release-years] album {album_id}: release {rel_id} ({rel_year}), "
+              f"group {rg_id} (first {orig})")
+    except Exception as e:
+        print(f"🎼 [release-years] album {album_id} ({mbid}) failed: {e}")
+
+
 def _relink_after_import(artist_name):
     """Background, after an album / YouTube import: the new tracks may be
     what some playlist was missing, so link them and the slot fills in by
@@ -15249,6 +15534,8 @@ def import_album():
         conn.commit()
         print(f"DEBUG: COMMIT successful! Returning success response")
         eventlet.spawn_n(_relink_after_import, artist_name)
+        if album_mbid:
+            eventlet.spawn_n(_record_release_years, album_id, album_mbid)
 
         return jsonify(
             {
@@ -15918,6 +16205,13 @@ def get_folder_contents():
 
     files = []
     formats_found = set()
+    # Whole-album image next to its split tracks: shown, flagged, not counted.
+    cue_images = _cue_image_names(folder_path)
+    if cue_images and not any(
+        os.path.splitext(n)[1].lower() in audio_extensions and n.lower() not in cue_images
+        for n in os.listdir(folder_path)
+    ):
+        cue_images = set()  # only the image here: it still needs splitting
 
     for item in sorted(os.listdir(folder_path)):
         item_path = os.path.join(folder_path, item)
@@ -15933,6 +16227,9 @@ def get_folder_contents():
             "size_formatted": format_size(size) if not is_dir else "",
             "extension": ext,
         }
+        if not is_dir and item.lower() in cue_images:
+            file_info["cue_image"] = True
+            file_info["note"] = "Whole-album image: the split tracks are imported instead"
 
         # For directories, count contents
         if is_dir:
@@ -16021,8 +16318,10 @@ def get_folder_contents():
             "files": files,
             "file_count": len([f for f in files if not f["is_directory"]]),
             "audio_count": len(
-                [f for f in files if f.get("extension") in audio_extensions]
+                [f for f in files if f.get("extension") in audio_extensions
+                 and not f.get("cue_image")]
             ),
+            "cue_image_skipped": sorted(f["name"] for f in files if f.get("cue_image")),
             "formats_found": sorted(list(formats_found)),
         }
     )
@@ -18556,6 +18855,36 @@ def api_album_editions(album_id):
         if out is None:
             return jsonify({"error": "Album not found"}), 404
         return jsonify(out)
+    except Exception as e:
+        traceback.print_exc()
+        return _error_response(e)
+
+
+@api.route("/api/albums/<int:album_id>/release", methods=["POST"])
+def api_album_set_release(album_id):
+    """Relink an album to the MusicBrainz release you actually have ("This is
+    mine" in the editions sheet; simpson1045, Dec 4, 2026: fix a poor pick made at
+    import). Sets mb_release_id, release group, year and original year, the
+    same as an import does. Body: {"release_id": "<MB release UUID>"}."""
+    try:
+        rid = ((request.get_json(silent=True) or {}).get("release_id") or "").strip()
+        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", rid):
+            return jsonify({"error": "release_id must be a MusicBrainz release id"}), 400
+        _record_release_years(album_id, rid)
+        db = get_db()
+        conn = db.get_connection()
+        try:
+            cur = db.get_cursor(conn)
+            cur.execute("SELECT id, year, original_year, mb_release_id, release_group_mbid "
+                        "FROM albums WHERE id = %s", (album_id,))
+            row = cur.fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return jsonify({"error": "Album not found"}), 404
+        if row["mb_release_id"] != rid:
+            return jsonify({"error": "MusicBrainz didn't answer for that release; try again"}), 502
+        return jsonify({"success": True, "album": dict(row)})
     except Exception as e:
         traceback.print_exc()
         return _error_response(e)

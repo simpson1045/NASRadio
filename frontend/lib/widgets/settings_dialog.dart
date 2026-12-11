@@ -34,11 +34,16 @@ class SettingsDialog extends StatefulWidget {
   final VoidCallback onRescanComplete;
   final AudioPlayerService audioPlayerService;
 
+  /// Shown as its own nav tab (Dec 2026) instead of a pop-up over Library:
+  /// full size, no close button, and tool screens open inside the tab.
+  final bool asPage;
+
   const SettingsDialog({
     super.key,
     required this.apiService,
     required this.onRescanComplete,
     required this.audioPlayerService,
+    this.asPage = false,
   });
 
   @override
@@ -956,11 +961,15 @@ class _SettingsDialogState extends State<SettingsDialog>
         ? MediaQuery.of(context).size.height * 0.8
         : 550.0;
 
+    final page = widget.asPage;
     return Dialog(
       backgroundColor: const Color(0xFF0d1b2a),
+      insetPadding: page ? EdgeInsets.zero : null,
+      shape: page ? const RoundedRectangleBorder() : null,
+      elevation: page ? 0 : null,
       child: SizedBox(
-        width: dialogWidth,
-        height: dialogHeight,
+        width: page ? double.infinity : dialogWidth,
+        height: page ? double.infinity : dialogHeight,
         child: Column(
           children: [
             // Header
@@ -1028,6 +1037,7 @@ class _SettingsDialogState extends State<SettingsDialog>
                     ),
                   ),
                   const Spacer(),
+                  if (!widget.asPage)
                   IconButton(
                     icon: const Icon(Icons.close, color: Colors.grey),
                     onPressed: () => Navigator.pop(context),
@@ -1477,7 +1487,7 @@ class _SettingsDialogState extends State<SettingsDialog>
           ),
           const SizedBox(height: 16),
           _buildButton('Manage Exclusions', Icons.block, () {
-            Navigator.pop(context);
+            if (!widget.asPage) Navigator.pop(context);
             Navigator.push(
               context,
               MaterialPageRoute(
@@ -1496,7 +1506,7 @@ class _SettingsDialogState extends State<SettingsDialog>
           ),
           const SizedBox(height: 16),
           _buildButton('Review Duplicates', Icons.content_copy, () {
-            Navigator.pop(context);
+            if (!widget.asPage) Navigator.pop(context);
             Navigator.push(
               context,
               MaterialPageRoute(
@@ -1516,7 +1526,7 @@ class _SettingsDialogState extends State<SettingsDialog>
           ),
           const SizedBox(height: 16),
           _buildButton('Show MusicBrainz gaps', Icons.spatial_audio_off, () {
-            Navigator.pop(context);
+            if (!widget.asPage) Navigator.pop(context);
             Navigator.push(
               context,
               MaterialPageRoute(
@@ -1626,7 +1636,7 @@ class _SettingsDialogState extends State<SettingsDialog>
           ),
           const SizedBox(height: 16),
           _buildButton('Auto-Detect Duplicates', Icons.auto_fix_high, () {
-            Navigator.pop(context);
+            if (!widget.asPage) Navigator.pop(context);
             Navigator.push(
               context,
               MaterialPageRoute(
@@ -1636,7 +1646,7 @@ class _SettingsDialogState extends State<SettingsDialog>
           }, primary: true),
           const SizedBox(height: 8),
           _buildButton('Manual Artist Merge', Icons.checklist, () {
-            Navigator.pop(context);
+            if (!widget.asPage) Navigator.pop(context);
             Navigator.push(
               context,
               MaterialPageRoute(
@@ -1653,7 +1663,7 @@ class _SettingsDialogState extends State<SettingsDialog>
           ),
           const SizedBox(height: 16),
           _buildButton('Merge Duplicate Albums', Icons.album, () {
-            Navigator.pop(context);
+            if (!widget.asPage) Navigator.pop(context);
             Navigator.push(
               context,
               MaterialPageRoute(
@@ -2628,16 +2638,6 @@ class _SettingsDialogState extends State<SettingsDialog>
                     ws.setAlertSeverity(value ? 'severe_only' : 'all');
                   },
                 ),
-                const SizedBox(height: 16),
-                // Ambient Sounds
-                _buildToggleRow(
-                  'Ambient Weather Sounds',
-                  'Play subtle rain sounds when it\'s raining',
-                  ws.ambientSounds,
-                  (value) {
-                    ws.setAmbientSounds(value);
-                  },
-                ),
                 const SizedBox(height: 24),
                 _buildSectionHeader('Testing'),
                 const SizedBox(height: 12),
@@ -2704,24 +2704,6 @@ class _SettingsDialogState extends State<SettingsDialog>
                       style: OutlinedButton.styleFrom(
                         foregroundColor: const Color(0xFFF9A825),
                         side: const BorderSide(color: Color(0xFFF9A825)),
-                      ),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        final player = audioplayers.AudioPlayer();
-                        await player.setVolume(0.3);
-                        await player.play(audioplayers.AssetSource('sounds/rain_ambient.wav'));
-                        // Stop after 5 seconds preview
-                        Future.delayed(const Duration(seconds: 5), () {
-                          player.stop();
-                          player.dispose();
-                        });
-                      },
-                      icon: const Icon(Icons.water_drop, size: 16),
-                      label: const Text('Rain (5s preview)'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFF00d4ff),
-                        side: const BorderSide(color: Color(0xFF00d4ff)),
                       ),
                     ),
                   ],
@@ -3086,7 +3068,8 @@ class _SettingsDialogState extends State<SettingsDialog>
     );
     if (confirmed == true) {
       await AuthService.instance.logout();
-      if (mounted) Navigator.of(context).pop(); // close settings → gate shows login
+      // Pop-up: close it so the gate shows login. Tab: the gate takes over.
+      if (mounted && !widget.asPage) Navigator.of(context).pop();
     }
   }
 

@@ -9,7 +9,7 @@ import 'package:flutter/material.dart';
 /// Until Nov 9 this used the marquee package, which scrolls forever, playing
 /// or paused (~80% of the time in motion, plus an always-on ShaderMask). On
 /// Windows that is a full-window redraw 60 times a second for as long as a
-/// long title is on screen: it alone kept FRAMEWORK hot with music paused.
+/// long title is on screen: it alone kept the laptop hot with music paused.
 class MarqueeText extends StatefulWidget {
   final String text;
   final TextStyle? style;

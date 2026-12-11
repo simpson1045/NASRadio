@@ -1,3 +1,4 @@
+import '../services/auth_http_client.dart';
 import 'package:flutter/material.dart';
 import 'dart:io' show Platform;
 import '../models/artist.dart';
@@ -10,12 +11,13 @@ import 'album_detail_screen.dart';
 import 'artist_detail_screen.dart';
 import 'genre_detail_screen.dart';
 import 'year_detail_screen.dart';
+import '../widgets/phone_menu.dart';
 import '../widgets/alphabet_scroll_bar.dart';
 import '../widgets/music_context_menu.dart';
-import '../widgets/settings_dialog.dart';
 import '../widgets/edition_badge.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'rss_feeds_screen.dart';
+import 'audiobooks_screen.dart';
 
 class LibraryScreen extends StatefulWidget {
   final AudioPlayerService audioPlayerService;
@@ -32,7 +34,7 @@ class LibraryScreen extends StatefulWidget {
 }
 
 class _LibraryScreenState extends State<LibraryScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, RequestScopeMixin {
   final ApiService _apiService = ApiService();
   late TabController _tabController;
 
@@ -67,24 +69,24 @@ class _LibraryScreenState extends State<LibraryScreen>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 6, vsync: this);
+    _tabController = TabController(length: 7, vsync: this);
     _tabController.addListener(_onTabChanged);
     _songsScrollController.addListener(_onSongsScroll);
-    _loadData();
+    scoped(_loadData);
   }
 
   void _onTabChanged() {
     // Load songs only when Songs tab is selected (index 2)
     if (_tabController.index == 2 && !_songsLoaded && !_songsLoading) {
-      _loadSongs();
+      scoped(_loadSongs);
     }
     // Load genres when Genres tab is selected (index 3)
     if (_tabController.index == 3 && !_genresLoaded && !_genresLoading) {
-      _loadGenres();
+      scoped(_loadGenres);
     }
     // Load years when Years tab is selected (index 4)
     if (_tabController.index == 4 && !_yearsLoaded && !_yearsLoading) {
-      _loadYears();
+      scoped(_loadYears);
     }
   }
 
@@ -106,8 +108,11 @@ class _LibraryScreenState extends State<LibraryScreen>
 
   Future<void> _loadData() async {
     try {
-      final artists = await _apiService.getArtists();
-      final albums = await _apiService.getAlbums();
+      // Both at once (they used to run one after the other).
+      final artistsF = _apiService.getArtists();
+      final albumsF = _apiService.getAlbums();
+      final artists = await artistsF;
+      final albums = await albumsF;
 
       if (!mounted) return;
       setState(() {
@@ -258,16 +263,9 @@ class _LibraryScreenState extends State<LibraryScreen>
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        leading: phoneMenuLeading(context),
         title: const Text('Library'),
         backgroundColor: const Color(0xFF0d1b2a),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.settings),
-            onPressed: () {
-              _showSettingsDialog();
-            },
-          ),
-        ],
         bottom: TabBar(
           controller: _tabController,
           isScrollable: true,
@@ -284,6 +282,7 @@ class _LibraryScreenState extends State<LibraryScreen>
             Tab(text: 'Genres'),
             Tab(text: 'Years'),
             Tab(text: 'Pods'),
+            Tab(text: 'Books'),
           ],
         ),
       ),
@@ -303,6 +302,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                   audioPlayerService: widget.audioPlayerService,
                   showMiniPlayer: false,
                 ),
+                AudiobooksScreen(audioPlayerService: widget.audioPlayerService),
               ],
             ),
     );
@@ -392,7 +392,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                   ? ClipRRect(
                       borderRadius: BorderRadius.circular(4),
                       child: CachedNetworkImage(
-                        imageUrl: _apiService.getArtworkUrl(album.id),
+                        imageUrl: _apiService.getArtworkUrl(album.id, fit: 50),
                         width: 50,
                         memCacheWidth: 100,
                         height: 50,
@@ -494,7 +494,7 @@ class _LibraryScreenState extends State<LibraryScreen>
           leading: ClipRRect(
             borderRadius: BorderRadius.circular(4),
             child: CachedNetworkImage(
-              imageUrl: _apiService.getArtworkUrl(song.albumId),
+              imageUrl: _apiService.getArtworkUrl(song.albumId, fit: 220),
               width: _isMobile ? 45 : 50,
               height: _isMobile ? 45 : 50,
               fit: BoxFit.cover,
@@ -534,6 +534,7 @@ class _LibraryScreenState extends State<LibraryScreen>
               ? MusicContextMenu(
                   itemType: 'song',
                   itemId: song.id,
+                  song: song,
                   itemName: song.title,
                   audioPlayerService: widget.audioPlayerService,
                 )
@@ -544,6 +545,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                     MusicContextMenu(
                       itemType: 'song',
                       itemId: song.id,
+                      song: song,
                       itemName: song.title,
                       audioPlayerService: widget.audioPlayerService,
                     ),
@@ -928,18 +930,5 @@ class _LibraryScreenState extends State<LibraryScreen>
       case 1950: return Colors.brown;
       default: return Colors.grey;
     }
-  }
-
-  void _showSettingsDialog() {
-    showDialog(
-      context: context,
-      builder: (BuildContext context) {
-        return SettingsDialog(
-          apiService: _apiService,
-          onRescanComplete: _loadData,
-          audioPlayerService: widget.audioPlayerService,
-        );
-      },
-    );
   }
 }

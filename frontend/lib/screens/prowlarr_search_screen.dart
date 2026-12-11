@@ -167,6 +167,13 @@ class _ProwlarrSearchScreenState extends State<ProwlarrSearchScreen> {
 
   @override
   void dispose() {
+    // Leaving mid-search = the red ❌: the server's indexer searches kept
+    // running (up to 2 min for deep) after the screen was gone.
+    final id = _searchId;
+    if (id != null && (_isLoading || _isDeepSearching)) {
+      _apiService.cancelProwlarrSearch(id).ignore();
+    }
+    _searchGen++;
     _searchController.dispose();
     _searchFocusNode.removeListener(_onFocusChange);
     _searchFocusNode.dispose();

@@ -573,6 +573,12 @@ class _YouTubeDownloadScreenState extends State<YouTubeDownloadScreen> {
 
   @override
   void dispose() {
+    // Leaving mid-playlist-download: stop the loop and the server's current
+    // track (it only stopped by accident, via a setState crash).
+    if (_isDownloading && _currentOperationId != null) {
+      _isDownloading = false;
+      _apiService.cancelYouTubeDownload(_currentOperationId!).ignore();
+    }
     _socket?.disconnect();
     _socket?.dispose();
     _urlController.dispose();
@@ -1577,6 +1583,12 @@ class _YouTubeDownloadScreenState extends State<YouTubeDownloadScreen> {
             track['url'] ?? 'https://www.youtube.com/watch?v=${track['id']}';
         final trackTitle = track['title'] ?? 'Track ${i + 1}';
 
+        // Leaving the screen sets _isDownloading = false in dispose (and
+        // tells the server to cancel); this check ends the loop cleanly.
+        if (!mounted || !_isDownloading) {
+          downloaded.clear();
+          break;
+        }
         setState(() {
           _downloadProgress = ((i / includedTracks.length) * 100).toInt();
           _downloadStatus =
@@ -1780,10 +1792,14 @@ class _YouTubeDownloadScreenState extends State<YouTubeDownloadScreen> {
           : artist;
 
       try {
-        setState(
-          () => _downloadStatus =
-              'Tagging ${i + 1}/${_downloadedTracks.length}: $title',
-        );
+        // Leaving mid-import used to throw here and stop the loop, leaving
+        // the album half-imported; an import you started now finishes.
+        if (mounted) {
+          setState(
+            () => _downloadStatus =
+                'Tagging ${i + 1}/${_downloadedTracks.length}: $title',
+          );
+        }
 
         // Apply tags: per-track artist + album-level album_artist.
         await _apiService.tagYouTubeDownload(filename, {
@@ -1809,6 +1825,7 @@ class _YouTubeDownloadScreenState extends State<YouTubeDownloadScreen> {
       }
     }
 
+    if (!mounted) return;
     _showSuccess(
       'Imported $successCount/${_downloadedTracks.length} tracks to "$album"',
     );

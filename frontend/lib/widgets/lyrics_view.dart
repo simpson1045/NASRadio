@@ -67,7 +67,7 @@ class _LyricsViewState extends State<LyricsView> with TickerProviderStateMixin {
   http.Client? _lyricsClient;
 
   // Glow on the current line. Held steady: a pulse would draw a new frame
-  // every vsync even while paused (Nov 4: FRAMEWORK ran hot behind it).
+  // every vsync even while paused (Nov 4: the laptop ran hot behind it).
   late AnimationController _glowController;
   late Animation<double> _glowAnimation;
 

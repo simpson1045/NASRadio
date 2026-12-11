@@ -1,3 +1,4 @@
+import '../services/auth_http_client.dart';
 import 'package:flutter/material.dart';
 import 'dart:async';
 import 'dart:io' show Platform;
@@ -9,6 +10,7 @@ import '../services/audio_player_service.dart';
 import 'artist_detail_screen.dart';
 import 'album_detail_screen.dart';
 import 'now_playing_screen.dart';
+import '../widgets/phone_menu.dart';
 import '../widgets/music_context_menu.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -31,7 +33,7 @@ class SearchScreen extends StatefulWidget {
   State<SearchScreen> createState() => _SearchScreenState();
 }
 
-class _SearchScreenState extends State<SearchScreen> {
+class _SearchScreenState extends State<SearchScreen> with RequestScopeMixin {
   final ApiService _apiService = ApiService();
   final TextEditingController _searchController = TextEditingController();
   Timer? _debounceTimer;
@@ -58,7 +60,7 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void initState() {
     super.initState();
-    _loadDiscoveryContent();
+    scoped(_loadDiscoveryContent);
     _loadSearchHistory();
   }
 
@@ -218,6 +220,7 @@ class _SearchScreenState extends State<SearchScreen> {
     return Scaffold(
       resizeToAvoidBottomInset: false,
       appBar: AppBar(
+        leading: phoneMenuLeading(context),
         title: TextField(
           controller: _searchController,
           autofocus: true,
@@ -476,7 +479,7 @@ class _SearchScreenState extends State<SearchScreen> {
             ClipRRect(
               borderRadius: BorderRadius.circular(8),
               child: CachedNetworkImage(
-                imageUrl: _apiService.getArtworkUrl(song.albumId),
+                imageUrl: _apiService.getArtworkUrl(song.albumId, fit: size),
                 width: size,
                 height: size,
                 fit: BoxFit.cover,
@@ -563,7 +566,7 @@ class _SearchScreenState extends State<SearchScreen> {
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(8),
                 child: CachedNetworkImage(
-                  imageUrl: _apiService.getArtworkUrl(album.id),
+                  imageUrl: _apiService.getArtworkUrl(album.id, fit: size),
                   width: size,
                   height: size,
                   fit: BoxFit.cover,
@@ -784,7 +787,7 @@ class _SearchScreenState extends State<SearchScreen> {
             leading: ClipRRect(
               borderRadius: BorderRadius.circular(4),
               child: CachedNetworkImage(
-                imageUrl: _apiService.getArtworkUrl(song.albumId),
+                imageUrl: _apiService.getArtworkUrl(song.albumId, fit: 220),
                 width: _isMobile ? 45 : 50,
                 height: _isMobile ? 45 : 50,
                 fit: BoxFit.cover,
@@ -845,6 +848,7 @@ class _SearchScreenState extends State<SearchScreen> {
                 ? MusicContextMenu(
                     itemType: 'song',
                     itemId: song.id,
+                    song: song,
                     itemName: song.title,
                     audioPlayerService: widget.audioPlayerService,
                   )
@@ -855,6 +859,7 @@ class _SearchScreenState extends State<SearchScreen> {
                       MusicContextMenu(
                         itemType: 'song',
                         itemId: song.id,
+                        song: song,
                         itemName: song.title,
                         audioPlayerService: widget.audioPlayerService,
                       ),

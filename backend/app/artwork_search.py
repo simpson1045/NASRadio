@@ -554,6 +554,59 @@ class ArtworkSearch:
             print(f"Spotify cover search failed: {e}")
             return None
 
+    def search_itunes_covers(self, artist_name, album_title, track_count=None, limit=3):
+        """Official digital covers from Apple's iTunes catalog (free search API,
+        no login). Apple serves its master, usually 1400-3000+ px; asking for
+        3000x3000 returns the largest it has without upscaling. Best for albums
+        MusicBrainz / the Cover Art Archive don't have (Dec 2026: the Grinch TV
+        soundtrack, unlinked, 500 px). Returns [{url, preview, name, artist,
+        year, track_count, score}] best first."""
+        def norm(v):
+            return re.sub(r"[^a-z0-9]", "", (v or "").lower())
+        def strip_extras(t):
+            return re.sub(r"\s*[\(\[][^)\]]*[\)\]]", "", t or "").strip()
+        seen, found = set(), []
+        terms = [f"{artist_name} {album_title}"]
+        if strip_extras(album_title) != album_title:
+            terms.append(f"{artist_name} {strip_extras(album_title)}")
+        for term in terms:
+            try:
+                r = requests.get("https://itunes.apple.com/search",
+                                 params={"term": term, "entity": "album", "limit": 15, "country": "US"},
+                                 headers=self.headers, timeout=15)
+                items = r.json().get("results", []) if r.status_code == 200 else []
+            except Exception as e:
+                print(f"iTunes cover search failed: {e}")
+                items = []
+            for a in items:
+                cid = a.get("collectionId")
+                art = a.get("artworkUrl100") or ""
+                if not cid or cid in seen or not art:
+                    continue
+                seen.add(cid)
+                name, artist = a.get("collectionName", ""), a.get("artistName", "")
+                score = 0
+                na, nt = norm(artist_name), norm(strip_extras(album_title))
+                if na and (na in norm(artist) or norm(artist) in na):
+                    score += 40
+                if nt and nt in norm(name):
+                    score += 40
+                if norm(album_title) == norm(name) or norm(name).endswith(norm(album_title)):
+                    score += 10
+                if track_count and a.get("trackCount") == track_count:
+                    score += 15
+                if score < 40:
+                    continue
+                found.append({
+                    "url": re.sub(r"/[^/]+$", "/3000x3000bb.jpg", art),
+                    "preview": re.sub(r"/[^/]+$", "/600x600bb.jpg", art),
+                    "name": name, "artist": artist,
+                    "year": (a.get("releaseDate") or "")[:4] or None,
+                    "track_count": a.get("trackCount"), "score": score,
+                })
+        found.sort(key=lambda x: -x["score"])
+        return found[:limit]
+
     def download_and_save_from_url(self, image_url, album_id, crop_square=True,
                                    max_retries=2):
         """Download artwork directly from an image URL (YouTube thumbnail,
@@ -570,6 +623,15 @@ class ArtworkSearch:
                     return None
 
                 img = Image.open(BytesIO(response.content))
+                artwork_filename = f"album_{album_id}.jpg"
+                artwork_path = os.path.join(self.artwork_dir, artwork_filename)
+                # Square JPEG (Apple / Cover Art masters): keep the original
+                # bytes, no re-encode.
+                if img.format == "JPEG" and img.mode in ("RGB", "L") and img.width == img.height:
+                    with open(artwork_path, "wb") as f:
+                        f.write(response.content)
+                    print(f"✅ Saved artwork from URL (as-is, {img.width}px): {artwork_filename}")
+                    return artwork_filename
                 if img.mode in ("RGBA", "LA", "P"):
                     img = img.convert("RGB")
                 if crop_square and img.width != img.height:

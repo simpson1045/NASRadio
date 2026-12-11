@@ -20,12 +20,16 @@ class EditionsRow extends StatefulWidget {
   final String album;
   final AudioPlayerService audioPlayerService;
 
+  /// Called after "This is mine" relinks the album (its year may change).
+  final VoidCallback? onReleaseChanged;
+
   const EditionsRow({
     super.key,
     this.albumId,
     required this.artist,
     required this.album,
     required this.audioPlayerService,
+    this.onReleaseChanged,
   });
 
   @override
@@ -35,7 +39,57 @@ class EditionsRow extends StatefulWidget {
 class _EditionsRowState extends State<EditionsRow> {
   late Future<Map<String, dynamic>> _future;
 
+  /// The MusicBrainz release this album is linked to ("Yours" in the sheet).
+  String? _albumRelease;
+
+  String _releaseLine(Map r) => [
+        if ((r['date'] ?? '').toString().isNotEmpty) r['date'],
+        if ((r['country'] ?? '').toString().isNotEmpty) r['country'],
+        (r['formats'] as List? ?? []).join(' + '),
+        if ((r['label'] ?? '').toString().isNotEmpty) r['label'],
+        if ((r['track_count'] ?? 0) > 0) '${r['track_count']} tracks',
+      ].where((s) => s.toString().isNotEmpty).join(' · ');
+
+  /// "This is mine": relink the album to [r] (simpson1045, Dec 4, 2026: show which
+  /// release you have, and fix a poor pick made at import).
+  Future<void> _claim(BuildContext sheetCtx, Map r) async {
+    final ok = await showDialog<bool>(
+      context: sheetCtx,
+      builder: (dctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1a2332),
+        title: const Text('Is this your copy?'),
+        content: Text(
+            'Link this album to ${_releaseLine(r)}?\n\nIts year and edition '
+            'info will follow that release.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dctx, false),
+              child: const Text('Cancel')),
+          TextButton(
+              onPressed: () => Navigator.pop(dctx, true),
+              child: const Text("Yes, it's mine")),
+        ],
+      ),
+    );
+    if (ok != true || widget.albumId == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ApiService().setAlbumRelease(widget.albumId!, r['id'] as String);
+      if (sheetCtx.mounted) Navigator.pop(sheetCtx);
+      if (!mounted) return;
+      setState(() => _future = _load());
+      widget.onReleaseChanged?.call();
+      messenger.showSnackBar(
+          SnackBar(content: Text('Linked to ${_releaseLine(r)}')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+          content: Text("Couldn't relink: ${e.toString().replaceFirst('Exception: ', '')}")));
+    }
+  }
+
   static const Map<String, Color> _colors = {
+    'cd': Color(0xFF00d4ff),
+    'digital': Color(0xFF7986CB),
     'atmos': Color(0xFFB388FF),
     'surround': Color(0xFF26C6DA),
     'sacd': Color(0xFFFFD54F),
@@ -49,6 +103,8 @@ class _EditionsRowState extends State<EditionsRow> {
 
   /// What to add to the Prowlarr search for each edition type.
   static const Map<String, String> _searchWord = {
+    'cd': 'CD',
+    'digital': 'WEB',
     'atmos': 'Atmos',
     'surround': '5.1',
     'sacd': 'SACD',
@@ -61,6 +117,8 @@ class _EditionsRowState extends State<EditionsRow> {
   };
 
   static const Map<String, String> _labels = {
+    'cd': 'CD',
+    'digital': 'Digital',
     'atmos': 'Dolby Atmos',
     'surround': '5.1 / Surround',
     'sacd': 'SACD',
@@ -153,17 +211,45 @@ class _EditionsRowState extends State<EditionsRow> {
                           style: const TextStyle(color: Colors.white),
                         ),
                         subtitle: Text(
-                          [
-                            if ((r['date'] ?? '').toString().isNotEmpty) r['date'],
-                            if ((r['country'] ?? '').toString().isNotEmpty) r['country'],
-                            (r['formats'] as List? ?? []).join(' + '),
-                            if ((r['label'] ?? '').toString().isNotEmpty) r['label'],
-                            if ((r['track_count'] ?? 0) > 0) '${r['track_count']} tracks',
-                          ].where((s) => s.toString().isNotEmpty).join(' · '),
+                          _releaseLine(r),
                           style: const TextStyle(color: Colors.white54),
                         ),
-                        trailing: const Icon(Icons.open_in_new,
-                            size: 16, color: Colors.white38),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (r['id'] == _albumRelease)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF00d4ff)
+                                      .withValues(alpha: 0.18),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                      color: const Color(0xFF00d4ff)),
+                                ),
+                                child: const Text('✓ Yours',
+                                    style: TextStyle(
+                                        color: Color(0xFF00d4ff),
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600)),
+                              )
+                            else if (widget.albumId != null)
+                              TextButton(
+                                onPressed: () => _claim(ctx, r),
+                                child: const Text('This is mine',
+                                    style: TextStyle(fontSize: 12)),
+                              ),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              tooltip: 'Open on MusicBrainz',
+                              icon: const Icon(Icons.open_in_new,
+                                  size: 16, color: Colors.white38),
+                              onPressed: () => _open(
+                                  'https://musicbrainz.org/release/${r['id']}'),
+                            ),
+                          ],
+                        ),
                         onTap: () =>
                             _open('https://musicbrainz.org/release/${r['id']}'),
                       ),
@@ -250,6 +336,7 @@ class _EditionsRowState extends State<EditionsRow> {
             .map((t) => Map<String, dynamic>.from(t))
             .toList();
         final rg = data['release_group_mbid'] as String?;
+        _albumRelease = data['album_release_id'] as String?;
         final missing =
             (data['missing_on_musicbrainz'] as List? ?? []).cast<String>();
 
@@ -272,8 +359,10 @@ class _EditionsRowState extends State<EditionsRow> {
             children: [
               Row(
                 children: [
+                  // Was "EDITIONS AVAILABLE": "Vinyl 1" under that read as
+                  // if simpson1045's CD rip were vinyl (TSO, Dec 4, 2026).
                   const Text(
-                    'EDITIONS AVAILABLE',
+                    'ALSO RELEASED AS',
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,

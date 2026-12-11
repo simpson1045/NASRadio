@@ -140,7 +140,7 @@ class _RecentlyAddedScreenState extends State<RecentlyAddedScreen> {
                                     child: album.artworkPath != null
                                         ? CachedNetworkImage(
                                             imageUrl: _apiService.getArtworkUrl(
-                                              album.id,
+                                              album.id, fit: 220,
                                             ),
                                             fit: BoxFit.cover,
                                             width: double.infinity,

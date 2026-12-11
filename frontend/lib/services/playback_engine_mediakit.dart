@@ -47,6 +47,11 @@ class MediaKitEngine implements PlaybackEngine {
       // position advances but nothing is audible), and the crossfade sounds
       // like a plain gapless cut — exactly the symptom observed. Force shared.
       platform.setProperty('audio-exclusive', 'no').catchError((_) {});
+      // Open the lookahead (playlist index 1) before the current track ends,
+      // so a gapless hand-off doesn't stop to open the next file over the
+      // network. Without it the Grinch story stalled ~0.65 s between tracks
+      // (simpson1045, Dec 11, 2026).
+      platform.setProperty('prefetch-playlist', 'yes').catchError((_) {});
     }
   }
 

@@ -45,6 +45,9 @@ def register_handlers():
         connected_devices[device_id] = {
             'sid': sid,
             'device_name': device_name,
+            # The desktop app that is also a PC's TV screen (the TV PC, Nov 29,
+            # 2026): cast_relay must not pause it when a cast starts there.
+            'tv_host': (data.get('tv_host') or '').strip().upper() or None,
         }
 
         # Join a private room for targeted messages

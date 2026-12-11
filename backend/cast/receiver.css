@@ -343,7 +343,7 @@ body {
   flex-direction: column;
   padding: 40px 80px;
   /* Transparent: the lyrics float over the same blurred artist background
-     as the now-playing view, cross-fading with it (Matt, Oct 30). */
+     as the now-playing view, cross-fading with it (simpson1045, Oct 30). */
   background: transparent;
   opacity: 0;
   pointer-events: none;
@@ -986,3 +986,46 @@ body.live-mode #waveform-canvas {
 body.perf-noblur #bg-image { filter: none; }
 body.perf-nobg #bg-image,
 body.perf-nobg #bg-overlay { display: none; }
+
+/* ─── Spoken word: audiobooks + chaptered podcasts (v27, Nov 29, 2026) ───
+   body.spoken-mode: the waveform canvas is the CHAPTER scrubber (flat bar),
+   the times are in-chapter, a chapter line sits above it and a thin
+   whole-book bar below. */
+.spoken-only { display: none; }
+body.spoken-mode .spoken-only { display: block; }
+body.spoken-mode #waveform-container { height: 132px; }
+body.spoken-mode #content { height: calc(100% - 132px); }
+
+#chapter-line {
+  font-size: 15px;
+  font-weight: 600;
+  color: #00d4ff;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 6px;
+}
+
+#book-bar {
+  height: 3px;
+  margin-top: 10px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+#book-bar-fill {
+  height: 100%;
+  width: 0;
+  background: rgba(0, 212, 255, 0.55);
+}
+
+body.spoken-mode #book-times {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.45);
+  font-variant-numeric: tabular-nums;
+}

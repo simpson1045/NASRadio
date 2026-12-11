@@ -92,6 +92,15 @@ class MainActivity : AudioServiceActivity() {
                         result.success(AlarmScheduler.nextAlarmAt(this))
                     }
                     "getRinging" -> result.success(AlarmRingService.ringing)
+                    "takeLog" -> result.success(
+                        AlarmLog.take(this, (call.arguments as? Number)?.toLong() ?: 0L))
+                    "openOverlaySettings" -> {
+                        startActivity(
+                            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+                                .setData(Uri.parse("package:$packageName"))
+                        )
+                        result.success(true)
+                    }
                     "stop" -> {
                         AlarmRingService.command(this, AlarmRingService.ACTION_STOP)
                         result.success(true)
@@ -138,14 +147,20 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent?.action == AlarmRingService.ACTION_RING_UI) showOverLockScreen(true)
+        if (intent?.action == AlarmRingService.ACTION_RING_UI) {
+            showOverLockScreen(true)
+            AlarmRingService.ringUiOpened(this, "fresh start")
+        }
         takeVoice(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == AlarmRingService.ACTION_RING_UI) showOverLockScreen(true)
+        if (intent.action == AlarmRingService.ACTION_RING_UI) {
+            showOverLockScreen(true)
+            AlarmRingService.ringUiOpened(this, "already running")
+        }
         takeVoice(intent)
     }
 
@@ -186,6 +201,10 @@ class MainActivity : AudioServiceActivity() {
         // The alarm may have ended (notification Stop, auto-silence) while we
         // were away: never keep showing over the lock screen after that.
         if (AlarmRingService.ringing == null) showOverLockScreen(false)
+        // Tell Dart the screen is up. Started in the background (a reboot,
+        // the media service), Dart's alarm setup waited for an "app resumed"
+        // that never came, so the diary and setup never ran (Dec 7, 2026).
+        AlarmBridge.channel?.invokeMethod("activityReady", null)
     }
 
     /** While an alarm rings: light the screen and show over the lock screen. */
@@ -209,6 +228,9 @@ class MainActivity : AudioServiceActivity() {
             "exact" to (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()),
             "fullScreen" to (Build.VERSION.SDK_INT < 34 || nm.canUseFullScreenIntent()),
             "notifications" to nm.areNotificationsEnabled(),
+            // Lets the alarm open its ring screen itself when Android shows
+            // only a banner (AlarmRingService.ringUiCheck).
+            "overlay" to Settings.canDrawOverlays(this),
         )
     }
 

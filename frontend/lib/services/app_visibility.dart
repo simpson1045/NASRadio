@@ -9,7 +9,7 @@ import 'package:flutter/widgets.dart';
 /// Windows never reports `hidden` for a minimized window (only `inactive`,
 /// the same as losing focus), so desktop minimize/restore comes from
 /// window_manager instead. Without this the Windows app burned ~23% GPU
-/// minimized (FRAMEWORK, Oct 2026).
+/// minimized (the laptop, Oct 2026).
 class AppVisibility {
   AppVisibility._();
   static final AppVisibility instance = AppVisibility._();

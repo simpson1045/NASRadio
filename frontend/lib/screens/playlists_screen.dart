@@ -5,6 +5,7 @@ import '../models/song.dart';
 import '../services/api_service.dart';
 import '../services/audio_player_service.dart';
 import 'playlist_detail_screen.dart';
+import '../widgets/phone_menu.dart';
 import '../widgets/spotify_import_dialog.dart';
 import '../widgets/m3u8_import_dialog.dart';
 import '../widgets/mouse_back_button_wrapper.dart';
@@ -442,7 +443,7 @@ class _PlaylistsScreenState extends State<PlaylistsScreen>
         final albumIds = snapshot.data!;
         if (albumIds.length < 4) {
           return CachedNetworkImage(
-            imageUrl: _apiService.getArtworkUrl(albumIds.first),
+            imageUrl: _apiService.getArtworkUrl(albumIds.first, fit: 40),
             fit: BoxFit.cover,
             placeholder: (context, url) =>
                 Container(color: const Color(0xFF16273a)),
@@ -455,7 +456,7 @@ class _PlaylistsScreenState extends State<PlaylistsScreen>
           physics: const NeverScrollableScrollPhysics(),
           children: albumIds.take(4).map((albumId) {
             return CachedNetworkImage(
-              imageUrl: _apiService.getArtworkUrl(albumId),
+              imageUrl: _apiService.getArtworkUrl(albumId, fit: 120),
               fit: BoxFit.cover,
               placeholder: (context, url) =>
                   Container(color: const Color(0xFF16273a)),
@@ -744,6 +745,7 @@ class _PlaylistsScreenState extends State<PlaylistsScreen>
     return MouseBackButtonWrapper(
       child: Scaffold(
         appBar: AppBar(
+          leading: phoneMenuLeading(context),
           title: const Text('Playlists'),
           backgroundColor: const Color(0xFF0d1b2a),
           actions: [

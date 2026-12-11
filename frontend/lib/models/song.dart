@@ -58,7 +58,7 @@ class Song {
   // Songs with sourceType='podcast' carry podcast metadata alongside the
   // normal music fields — the player treats them as regular songs and
   // the UI flips to the orange podcast theme based on sourceType.
-  final String sourceType; // 'local' | 'podcast' | 'station'
+  final String sourceType; // 'local' | 'podcast' | 'station' | 'audiobook'
   final int? podcastFeedId;
   final int? podcastEpisodeId;
   final int playedPosition; // seconds, for resume
@@ -75,6 +75,10 @@ class Song {
 
   bool get isPodcast => sourceType == 'podcast';
   bool get isStation => sourceType == 'station';
+  bool get isAudiobook => sourceType == 'audiobook';
+
+  /// Podcasts and audiobooks: resume, chapters, skip 10/30, no music extras.
+  bool get isSpokenWord => isPodcast || isAudiobook;
 
   /// Plain multichannel (no object metadata) — 5.0/5.1/7.1 SACD-style rips.
   bool get isSurround => audioChannels > 2 && !isAtmos;

@@ -1,3 +1,94 @@
+## 1.4.20 - 2026-12-11 (build 248)
+
+Audiobooks get a proper home, Wrapped arrives, alarms you can trust, and
+the app stays calm when the server goes down. Thirty-five beta builds of
+changes since 1.4.19.
+
+**Audiobooks**
+- Library has a Books tab: Continue listening at the top, then every author
+  with their series as rows of covers in order.
+- Each book has its own page: cover, narrator, series and number, length,
+  your progress, Resume / Play again / Start over, the description and the
+  chapter list.
+- Your spot is saved on the server, so the phone, the desktop and the TV
+  all pick up in the same place.
+- Books play like books: skip back 10 / forward 30, chapter skip, their own
+  playback speed, and they never show up in your music (no shuffles, Mix,
+  play counts, Last.fm, waveforms or lyrics).
+- Chapter scrubber: a big bar for the chapter you're in (name, time in and
+  time left) and a thin one for the whole book.
+- Android: the book you're listening to (and the next one in the series)
+  downloads in the background on Wi-Fi, so a drive with no signal still has
+  your book. If the signal drops mid-book, playback switches to the phone's
+  copy right where you were.
+
+**NASRadio Wrapped**
+- Your year in music as a deck of cards: minutes listened, top artists,
+  songs and albums, biggest month and day, what you had on repeat, when you
+  listen, decades, genres and artists new to you.
+- Each card plays a clip of its song; share any card as a picture.
+
+**Alarms**
+- Home shows your next alarm, and the alarm editor is redesigned.
+- If the phone restarts right when an alarm is due, it rings as soon as the
+  phone is back up (up to 30 minutes late) instead of being skipped.
+- If Android shows a ringing alarm as just a banner, NASRadio can open the
+  full alarm screen itself ("Display over other apps", one tap to allow).
+- Every ring is logged: when it fired, whether your music played, snoozes.
+
+**Playback**
+- Albums play gaplessly: crossfade stands down between tracks of the same
+  album played in order, and on computers the next track is opened before
+  the current one ends.
+- When the server stops answering, the player holds the song and picks
+  back up on its own once it's back, instead of skipping through your queue.
+- Pausing right after skipping a song sticks.
+- A playlist that lists a song twice no longer jumps back and replays
+  everything in between after the app reopens.
+- Renaming an album updates songs already in your queue.
+
+**Now Playing**
+- The background is a blurred photo of the artist (the album cover when
+  there's no photo).
+- Phones: the album sits under the artist, a long title scrolls between the
+  dislike and heart buttons, and landscape uses the same side-by-side
+  layout as computers.
+- Computers: on wide, short windows the cover sits on the left at nearly
+  full height with everything else at full size on the right.
+
+**Home, navigation and albums**
+- A tidier home screen: weather next to the greeting, stats on one line, and
+  the big buttons in one row you swipe sideways.
+- Settings has its own spot: in the sidebar on computers (which now
+  collapses to icons), and in a new menu on phones (tap the menu button or
+  swipe from the left edge) along with Downloads, Import, Stations and more.
+- Albums show their original release year ("1986 - Remastered 2014"), the
+  editions row includes CD and Digital and marks the one you own, and "This
+  is mine" relinks an album to the right release.
+- Album page on computers: one scroll bar, and the title no longer hides
+  behind the cover.
+
+**Covers**
+- The artwork picker can find covers on Apple Music (official digital art,
+  often 3000 px), so albums MusicBrainz doesn't have get proper covers too.
+- Big covers no longer slow the app down: lists, grids and Now Playing load
+  a copy sized for the screen, and only the zoom view loads the original.
+
+**Remote control and TV**
+- Controlling another device works properly: play/pause, shuffle, repeat,
+  speed, volume, chapters and books all follow the other device.
+- A Windows PC hooked to the TV can show the cast screen right inside
+  NASRadio.
+
+**Weather**
+- Alerts you've already seen stay quiet until they expire, tapping X stops
+  the voice right away, and the temperature no longer drops out when a
+  station sends an empty reading.
+
+**Playlists**
+- Removing a song from a playlist removes only the copy you picked (a song
+  listed twice used to lose both).
+
 ## 1.4.19 - 2026-11-24 (build 212)
 
 Linux fixes first: the 1.4.18 Linux download crashed at startup on most

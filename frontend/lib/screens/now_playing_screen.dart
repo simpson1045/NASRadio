@@ -10,6 +10,7 @@ import '../services/api_service.dart';
 import '../services/app_logger.dart';
 import '../widgets/chapter_strip.dart';
 import '../widgets/chaptered_slider.dart';
+import '../widgets/chapter_scrubber.dart';
 import '../widgets/chapters_sheet.dart';
 import '../widgets/lyrics_view.dart';
 import '../models/song_chapter.dart';
@@ -22,6 +23,8 @@ import '../widgets/favorite_button.dart';
 import '../widgets/waveform_progress_bar.dart';
 import '../widgets/mouse_back_button_wrapper.dart';
 import '../models/song.dart';
+import '../models/audiobook.dart';
+import 'audiobook_detail_screen.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../widgets/marquee_text.dart';
 import '../widgets/image_zoom.dart';
@@ -251,6 +254,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   // and seeks immediately from that target, so four fast +30 taps jump +120s
   // as a single logical operation. Cleared after 600ms of no further presses.
   Duration? _pendingSkipTarget;
+  DateTime? _pendingSkipAt;
   Timer? _pendingSkipResetTimer;
 
   // Disc names cache
@@ -508,7 +512,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     // to the state-change listener + this one-shot initial prime.
     final initialSong = widget.audioPlayerService.currentSong;
     if (initialSong != null) {
-      if (!initialSong.isPodcast && !_waveformLoading) {
+      if (!initialSong.isSpokenWord && !_waveformLoading) {
         _loadWaveform(initialSong.id);
       }
       _loadChaptersFor(initialSong);
@@ -588,7 +592,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         });
       }
       // Load waveform on song change (not in build() which fires on every position update)
-      if (newSong != null && !_waveformLoading) {
+      if (newSong != null && !newSong.isAudiobook && !_waveformLoading) {
         _loadWaveform(newSong.id);
       }
       // Load chapters on song change — only for podcasts.
@@ -608,7 +612,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     // even when Now Playing wasn't the visible route, because the
     // listener stays attached as long as the screen is mounted.
     if (positionChanged && mounted) {
-      _interpolatedPositionNotifier.value = newPosition;
+      _interpolatedPositionNotifier.value = _shown(newPosition);
     }
     if (mounted &&
         (songChanged || playingChanged || bufferingChanged || stationTrackChanged)) {
@@ -671,18 +675,14 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   Future<void> _syncMobileFullScreenToOrientation(
       Orientation orientation) async {
     if (!_isMobile || !mounted) return;
-    final shouldBeFullScreen = orientation == Orientation.landscape;
-    if (shouldBeFullScreen == _isFullScreen) return;
-
-    if (shouldBeFullScreen) {
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    } else {
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    }
+    // Landscape used to flip into the immersive fullscreen layout. It now
+    // uses the side-by-side layout the laptop gets (simpson1045, Dec 11): only the
+    // system bars hide, for room.
+    final landscape = orientation == Orientation.landscape;
+    await SystemChrome.setEnabledSystemUIMode(
+        landscape ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
     if (!mounted) return;
-    setState(() {
-      _isFullScreen = shouldBeFullScreen;
-    });
+    if (_isFullScreen) setState(() => _isFullScreen = false);
   }
 
   void _startSmoothTicker() {
@@ -708,7 +708,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       // sync service interpolates the target's 1Hz pushes — so mirror it
       // directly instead of extrapolating on top (which would double-advance).
       if (svc.isControlling) {
-        _interpolatedPositionNotifier.value = svc.position;
+        _interpolatedPositionNotifier.value = _shown(svc.position);
         return;
       }
       // Self-heal the playback gate from the ticker as well. If audio is
@@ -729,9 +729,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           _lastKnownPosition = svc.position;
           _lastPositionTime = DateTime.now();
         }
-        _interpolatedPositionNotifier.value = _genuinePlaybackStarted
+        _interpolatedPositionNotifier.value = _shown(_genuinePlaybackStarted
             ? _interpolatedPosition
-            : svc.position;
+            : svc.position);
       }
   }
 
@@ -744,7 +744,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   /// 30 fps from a timer instead of every vsync. Nobody's watching it closely
   /// then, and at 30 fps the bar still glides (a third of a pixel a frame on a
   /// 4-minute song). Nov 23, 2026: 60 fps cost NASRadio ~10% GPU plus ~12% in
-  /// Mint's compositor on FRAMEWORK. Clicking back in = 60 fps again. A
+  /// Mint's compositor on the laptop. Clicking back in = 60 fps again. A
   /// minimized window or hidden section (TickerMode off) runs neither.
   void _syncSmoothTicker() {
     final t = _smoothTicker;
@@ -790,6 +790,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     _smoothTicker = null;
   }
 
+  /// What the scrubber and clocks show: a pending -10/+30 target (moving on
+  /// with playback) until it expires, else [p].
+  Duration _shown(Duration p) {
+    final t = _pendingSkipTarget;
+    if (t == null || _isSeeking) return p;  // a drag shows the finger
+    if (widget.audioPlayerService.isPlaying && _pendingSkipAt != null) {
+      return t + DateTime.now().difference(_pendingSkipAt!);
+    }
+    return t;
+  }
+
   Duration get _interpolatedPosition {
     if (_isSeeking ||
         !widget.audioPlayerService.isPlaying ||
@@ -803,6 +814,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
   void _openSongAlbum(Song song) {
     if (song.isStation) return; // a live stream has no album page to open
+    if (song.isAudiobook) {
+      _openBook(song);
+      return;
+    }
     if (song.isPodcast) {
       _navigateToPodcast();
       return;
@@ -819,6 +834,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
   void _openSongArtist(Song song) {
     if (song.isStation) return; // a live stream has no artist page to open
+    if (song.isAudiobook) {
+      _openBook(song);
+      return;
+    }
     if (song.isPodcast) {
       _navigateToPodcast();
       return;
@@ -888,7 +907,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   /// 👎 next to the heart: tap = 'Not now' (held 30 days, skipped right
   /// away, with Undo); long-press = also 'Never play this'.
   Widget _buildNotNowButton(Song song, double size) {
-    if (song.isStation || song.isPodcast) return const SizedBox.shrink();
+    if (song.isStation || song.isSpokenWord) return const SizedBox.shrink();
     return GestureDetector(
       onLongPress: () => _notNowMenu(song),
       child: IconButton(
@@ -1062,6 +1081,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         final remainingMs =
             duration.inMilliseconds - position.inMilliseconds - crossfadeLeadMs;
         final show = !svc.isPlayingPodcast &&
+            !svc.isControlling &&
             idx >= 0 &&
             idx < queue.length - 1 &&
             duration > Duration.zero &&
@@ -1098,7 +1118,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                       ClipRRect(
                         borderRadius: BorderRadius.circular(8),
                         child: CachedNetworkImage(
-                          imageUrl: _artworkUrlForSong(next),
+                          imageUrl: _artworkUrlForSong(next, fit: 52),
                           width: 52,
                           memCacheWidth: 104,
                           height: 52,
@@ -1220,7 +1240,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         ? song.artists.first.id
         : song.artistId;
     final artistImageUrl = _apiService.getArtistImageUrl(artistId);
-    final albumArtUrl = _artworkUrlForSong(song);
+    final albumArtUrl = _artworkUrlForSong(song, fit: 640);
 
     // Artwork tile — same look in both layouts.
     final artworkWidget = Container(
@@ -1283,7 +1303,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                   // Stations & podcasts have no artist photo — use their own
                   // artwork (station favicon / feed art) so the glassy backdrop
                   // isn't the blue error-gradient. albumArtUrl == _artworkUrlForSong.
-                  imageUrl: (song.isPodcast || song.isStation) ? albumArtUrl : artistImageUrl,
+                  imageUrl: (song.isSpokenWord || song.isStation) ? albumArtUrl : artistImageUrl,
                   memCacheWidth: 400,
                   fadeInDuration: Duration.zero,
                   fadeOutDuration: Duration.zero,
@@ -1362,7 +1382,20 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
                   const Spacer(),
 
-                  artworkWidget,
+                  // The artwork takes what's left after the text, scrubber,
+                  // controls and bottom row (capped at 45% of the height).
+                  // A fixed 45% pushed the bottom row off a 1080p-ish
+                  // window on Mint (Dec 3, 2026).
+                  Flexible(
+                    flex: 8,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: artworkSize,
+                        maxHeight: artworkSize,
+                      ),
+                      child: AspectRatio(aspectRatio: 1, child: artworkWidget),
+                    ),
+                  ),
 
                   const SizedBox(height: 32),
 
@@ -1486,7 +1519,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                             // like the normal screen. Falls back to the plain
                             // slider for podcasts or before the waveform loads.
                             if (_hasUsableWaveform &&
-                                !widget.audioPlayerService.isPlayingPodcast)
+                                !widget.audioPlayerService.isPlayingSpokenWord)
                               WaveformProgressBar(
                                 waveformData: _waveformData,
                                 position: displayPosition,
@@ -1680,6 +1713,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
+                      if (!widget.audioPlayerService.isPlayingSpokenWord)
                       IconButton(
                         icon: Icon(
                           Icons.lyrics,
@@ -2049,6 +2083,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
+                    if (!widget.audioPlayerService.isPlayingSpokenWord)
                     IconButton(
                       icon: Icon(
                         Icons.lyrics,
@@ -2088,16 +2123,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                         color: Colors.white70,
                         size: 22,
                       ),
-                      onPressed: () {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (context) => QueueScreen(
-                              audioPlayerService: widget.audioPlayerService,
-                            ),
-                          ),
-                        );
-                      },
+                      onPressed: _openQueue,
                     ),
                     const SizedBox(width: 8),
                     IconButton(
@@ -2182,7 +2208,27 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     return '$minutes:${seconds.toString().padLeft(2, '0')}';
   }
 
+  /// The book's page (cover, chapters, Start over).
+  Future<void> _openBook(Song song) async {
+    try {
+      final data = await _apiService.getAudiobook(song.id);
+      if (!mounted) return;
+      final book = Audiobook.fromJson((data['book'] as Map).cast<String, dynamic>());
+      _pushBelowPlayer(MaterialPageRoute(
+        builder: (_) => AudiobookDetailScreen(
+          audiobook: book,
+          audioPlayerService: widget.audioPlayerService,
+        ),
+      ));
+    } catch (_) {}
+  }
+
   void _navigateToSource() {
+    final current = widget.audioPlayerService.currentSong;
+    if (current != null && current.isAudiobook) {
+      _openBook(current);
+      return;
+    }
     // Podcast: navigate to podcast detail screen
     if (widget.audioPlayerService.isPlayingPodcast) {
       _navigateToPodcast();
@@ -2274,12 +2320,33 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   /// the episode ID (virtual song IDs are negative and can't be looked up
   /// as a songs row directly). For music, we short-circuit — music doesn't
   /// have chapters in this feature yet.
+  /// Chapters that start after 0:00 (ASOT's first marker is at 1:10, the
+  /// show intro before it) get an "Intro" chapter for the gap, so the
+  /// chapter scrubber and strip cover the whole episode.
+  static List<SongChapter> _withIntro(List<SongChapter> ch) {
+    if (ch.isEmpty || ch.first.startTimeSeconds <= 5) return ch;
+    return [
+      const SongChapter(
+          orderIndex: -1, startTimeSeconds: 0, title: 'Intro', isSkippable: false),
+      ...ch,
+    ];
+  }
+
   Future<void> _loadChaptersFor(dynamic song) async {
     if (song == null) return;
     // Skip work if we've already loaded for this song. Use song.id as the
     // cache key — it's unique per Song instance (even virtual ones).
     if (_chaptersForSongId == song.id) return;
     _chaptersForSongId = song.id;
+
+    if (song.isAudiobook) {
+      final raw = await _apiService.getSongChapters(song.id as int);
+      if (!mounted || _chaptersForSongId != song.id) return;
+      setState(() {
+        _chapters = _withIntro(raw.map((m) => SongChapter.fromJson(m)).toList());
+      });
+      return;
+    }
 
     if (!song.isPodcast) {
       if (_chapters.isNotEmpty && mounted) {
@@ -2297,7 +2364,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     // current song on screen.
     if (_chaptersForSongId != song.id) return;
     setState(() {
-      _chapters = raw.map((m) => SongChapter.fromJson(m)).toList();
+      _chapters = _withIntro(raw.map((m) => SongChapter.fromJson(m)).toList());
     });
   }
 
@@ -2306,6 +2373,15 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   /// scanning a few chapters ahead; the modal is faster when there are
   /// 20+ chapters (ASOT: 29 tracks) and you want to jump somewhere
   /// specific without scrolling sideways.
+  void _showChaptersSheet() {
+    ChaptersSheet.show(
+      context,
+      chapters: _chapters,
+      currentPosition: _interpolatedPosition,
+      onSeek: (pos) => widget.audioPlayerService.seek(pos, autoplay: true),
+    );
+  }
+
   Widget _buildChaptersRow() {
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -2373,15 +2449,30 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     final player = widget.audioPlayerService;
     final duration = player.duration;
 
-    final base = _pendingSkipTarget ?? player.position;
+    // A pending target keeps moving while it plays, so the next press
+    // builds on where playback really is now.
+    var base = _pendingSkipTarget ?? player.position;
+    if (_pendingSkipTarget != null && _pendingSkipAt != null && player.isPlaying) {
+      base += DateTime.now().difference(_pendingSkipAt!);
+    }
     var target = base + delta;
     if (target < Duration.zero) target = Duration.zero;
     if (duration > Duration.zero && target > duration) target = duration;
 
     _pendingSkipTarget = target;
+    _pendingSkipAt = DateTime.now();
+    // Show where the taps are going right away: a controlled device's
+    // position only comes back 1-2 s later (Nov 29: 'no idea how far back
+    // I'm tapping').
+    _interpolatedPositionNotifier.value = target;
     _pendingSkipResetTimer?.cancel();
-    _pendingSkipResetTimer = Timer(const Duration(milliseconds: 600), () {
+    // Controlling another device, the mirrored position only catches up
+    // after phone -> server -> device -> cast -> back (1-2 s, Nov 29: rapid
+    // -10s on the TV PC's cast lost presses), so hold the target longer.
+    _pendingSkipResetTimer = Timer(
+        Duration(milliseconds: player.isControlling ? 3000 : 600), () {
       _pendingSkipTarget = null;
+      _pendingSkipAt = null;
     });
 
     player.seek(target);
@@ -2393,7 +2484,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   // to the current chapter's bounds.
 
   bool get _podcastHasChapters =>
-      widget.audioPlayerService.isPlayingPodcast && _chapters.isNotEmpty;
+      widget.audioPlayerService.isPlayingSpokenWord && _chapters.isNotEmpty;
 
   /// Index of the chapter at the current position (or a pending skip target),
   /// or -1 if there are no chapters.
@@ -2930,6 +3021,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                               );
                             },
                           ),
+                          if (!widget.audioPlayerService.isPlayingSpokenWord)
                           IconButton(
                             icon: Icon(
                               Icons.lyrics,
@@ -2954,17 +3046,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                           IconButton(
                             icon: const Icon(Icons.queue_music),
                             tooltip: 'Queue',
-                            onPressed: () {
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (context) => QueueScreen(
-                                    audioPlayerService:
-                                        widget.audioPlayerService,
-                                  ),
-                                ),
-                              );
-                            },
+                            onPressed: _openQueue,
                           ),
                           IconButton(
                             icon: Icon(
@@ -2987,14 +3069,14 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                     // since the image is static. This used to be a live
                     // BackdropFilter (sigma 80) that re-blurred the WHOLE screen
                     // on every frame anything in front of it moved (scrubber,
-                    // sparks, the lyrics drift): FRAMEWORK ran hot and the whole
+                    // sparks, the lyrics drift): the laptop ran hot and the whole
                     // laptop froze every few minutes (Nov 4, beta 179). Same fix
                     // as _buildImmersiveFullScreen.
                     // Song change: until Nov 9 this crossfaded two sigma-80
                     // blurs for 800 ms over a full-size decode, with
                     // CachedNetworkImage's own 0.5-1 s fades running INSIDE the
                     // blur, so it re-blurred the whole window every frame for
-                    // about a second at every song start (the moment FRAMEWORK
+                    // about a second at every song start (the moment the laptop
                     // froze). Now: a 400 px decode (it's blurred to nothing),
                     // no inner fades, a shorter crossfade.
                     RepaintBoundary(
@@ -3007,10 +3089,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                           ),
                           child: ImageFiltered(
                             imageFilter: ImageFilter.blur(sigmaX: 80, sigmaY: 80),
+                            // The artist's photo, like the fullscreen view
+                            // (simpson1045 asked for it here too, Dec 11). No photo
+                            // (404), a station, a podcast or a book: the
+                            // album/feed art instead.
                             child: CachedNetworkImage(
-                              // Station-/podcast-aware: getArtworkUrl(albumId) 404s
-                              // for stations & podcasts (albumId 0) → solid blue.
-                              imageUrl: _artworkUrlForSong(song),
+                              imageUrl: _backgroundUrlForSong(song),
                               memCacheWidth: 400,
                               fadeInDuration: Duration.zero,
                               fadeOutDuration: Duration.zero,
@@ -3021,9 +3105,24 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                               placeholder: (context, url) => Container(
                                 color: const Color(0xFF0a0e27),
                               ),
-                              errorWidget: (context, url, error) => Container(
-                                color: const Color(0xFF0a0e27),
-                              ),
+                              errorWidget: (context, url, error) =>
+                                  url == _artworkUrlForSong(song, fit: 120)
+                                      ? Container(color: const Color(0xFF0a0e27))
+                                      : CachedNetworkImage(
+                                          // Station-/podcast-aware: getArtworkUrl(albumId)
+                                          // 404s for stations & podcasts (albumId 0).
+                                          imageUrl: _artworkUrlForSong(song, fit: 120),
+                                          memCacheWidth: 400,
+                                          fadeInDuration: Duration.zero,
+                                          fadeOutDuration: Duration.zero,
+                                          placeholderFadeInDuration: Duration.zero,
+                                          fit: BoxFit.cover,
+                                          width: double.infinity,
+                                          height: double.infinity,
+                                          errorWidget: (_, __, ___) => Container(
+                                            color: const Color(0xFF0a0e27),
+                                          ),
+                                        ),
                             ),
                           ),
                         ),
@@ -3039,7 +3138,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                             audioPlayerService: widget.audioPlayerService,
                             songId: song.id,
                           )
-                        : _isMobile
+                        : _isMobile && !_isPhoneLandscape
                         ? _buildMobileBody(
                             song,
                             artworkSize,
@@ -3130,7 +3229,20 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     return (a != null && a.isNotEmpty) ? '$a • ${song.title}' : song.title;
   }
 
-  String _artworkUrlForSong(Song song) {
+  /// Now Playing backdrop: the artist's photo; album/feed art for stations,
+  /// podcasts and books (they have no artist photo). A missing photo falls
+  /// back to the album art in the image's errorWidget.
+  String _backgroundUrlForSong(Song song) {
+    if (song.isSpokenWord || song.isStation || song.isPodcast) {
+      return _artworkUrlForSong(song, fit: 120);
+    }
+    final artistId =
+        song.artists.isNotEmpty ? song.artists.first.id : song.artistId;
+    if (artistId <= 0) return _artworkUrlForSong(song, fit: 120);
+    return _apiService.getArtistImageUrl(artistId);
+  }
+
+  String _artworkUrlForSong(Song song, {double? fit}) {
     // Live stations carry their own artwork (favicon) — albumId is 0 and would
     // fall through to the default disc.
     if (song.isStation &&
@@ -3151,7 +3263,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       // Fallback is imperfect (podcasts don't map cleanly onto
       // the album-art endpoint) but at least avoids a null crash.
     }
-    return _apiService.getArtworkUrl(song.albumId);
+    return _apiService.getArtworkUrl(song.albumId, fit: fit);
   }
 
   Widget _buildSwipeableArtwork(Song song, double artworkSize) {
@@ -3208,7 +3320,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             onTap: () => _showFullArtwork(prevSong.albumId),
             child: Center(
               child: _MobileArtwork(
-                artworkUrl: _artworkUrlForSong(prevSong),
+                artworkUrl: _artworkUrlForSong(prevSong, fit: artworkSize),
                 size: artworkSize,
               ),
             ),
@@ -3218,7 +3330,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             onTap: () => _showFullArtwork(song.albumId, artworkUrl: _artworkUrlForSong(song)),
             child: Center(
               child: _MobileArtwork(
-                artworkUrl: _artworkUrlForSong(song),
+                artworkUrl: _artworkUrlForSong(song, fit: artworkSize),
                 size: artworkSize,
               ),
             ),
@@ -3228,7 +3340,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             onTap: () => _showFullArtwork(nextSong.albumId),
             child: Center(
               child: _MobileArtwork(
-                artworkUrl: _artworkUrlForSong(nextSong),
+                artworkUrl: _artworkUrlForSong(nextSong, fit: artworkSize),
                 size: artworkSize,
               ),
             ),
@@ -3236,6 +3348,18 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         ],
       ),
     );
+  }
+
+  bool get _isPhoneLandscape =>
+      _isMobile && MediaQuery.orientationOf(context) == Orientation.landscape;
+
+  /// The album under the artist on the phone, unless it would only repeat
+  /// the title (singles) or there's no real album (stations, podcasts, books).
+  bool _showAlbumLine(Song song) {
+    if (song.isStation || song.isPodcast || song.isSpokenWord) return false;
+    String n(String v) => v.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+    final album = n(song.albumTitle);
+    return album.isNotEmpty && album != n(song.title);
   }
 
   Widget _buildMobileBody(
@@ -3257,7 +3381,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               service: globalDeviceSyncService,
               onStopControl: () => globalDeviceSyncService.stopRemoteControl(),
             ),
-            const SizedBox(height: 4),
+            // The badge sat right on the cover (Nov 24): give it room while
+            // it's showing, nothing when idle.
+            AnimatedBuilder(
+              animation: globalDeviceSyncService,
+              builder: (_, __) => SizedBox(
+                height: globalDeviceSyncService.isController ||
+                        globalDeviceSyncService.isBeingControlled
+                    ? 18
+                    : 4,
+              ),
+            ),
             _buildSwipeableArtwork(song, artworkSize),
             const SizedBox(height: 16),
             Padding(
@@ -3265,7 +3399,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               child: Stack(
                 alignment: Alignment.center,
                 children: [
-                  Center(
+                  // Phone: the same lane as desktop (244). The 280 px box sat
+                  // partly under 👎 and ♥, so a long title scrolled beneath
+                  // them and even a short one touched them (simpson1045, Dec 11).
+                  Padding(
+                    padding: EdgeInsets.symmetric(
+                        horizontal: widget.audioPlayerService.isPlayingSpokenWord ? 0 : 50),
+                    child: Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 280),
                       child: GestureDetector(
@@ -3305,12 +3445,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                       ),
                     ),
                   ),
-                  if (!widget.audioPlayerService.isPlayingPodcast)
+                  ),
+                  if (!widget.audioPlayerService.isPlayingSpokenWord)
                   Positioned(
                     right: 0,
                     child: _buildFavoriteButton(song, 24),
                   ),
-                  if (!widget.audioPlayerService.isPlayingPodcast)
+                  if (!widget.audioPlayerService.isPlayingSpokenWord)
                   Positioned(
                     left: 0,
                     child: _buildNotNowButton(song, 22),
@@ -3318,9 +3459,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 ],
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             _buildFormatBadge(song),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             AnimatedSwitcher(
               duration: const Duration(milliseconds: 500),
               child: Padding(
@@ -3339,7 +3480,29 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 ),
               ),
             ),
-            const SizedBox(height: 16),
+            // The album, quieter, under the artist (simpson1045, Dec 11). Scrolls
+            // when long instead of wrapping into a crowded second line.
+            if (_showAlbumLine(song))
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 500),
+                child: Padding(
+                  key: ValueKey('${song.id}_album'),
+                  padding: const EdgeInsets.fromLTRB(40, 3, 40, 0),
+                  child: GestureDetector(
+                    onTap: () => _openSongAlbum(song),
+                    child: Center(
+                      child: MarqueeText(
+                        text: song.albumTitle,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: Colors.white60,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            const SizedBox(height: 14),
             // Wrap waveform/chapter slider + time row in a single
             // ValueListenableBuilder — these are the visible scrubber
             // in the immersive fullscreen layout (the one simpson1045 was
@@ -3354,9 +3517,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                     livePosition.inMilliseconds > duration.inMilliseconds
                         ? duration
                         : livePosition;
+                // Chapters (books, chaptered podcasts): a chapter scrubber + a thin
+                // whole-book bar instead of one long bar.
+                final chapterMode =
+                    widget.audioPlayerService.isPlayingSpokenWord && _chapters.length >= 2;
                 return Column(
                   children: [
-                    if (_hasUsableWaveform && !widget.audioPlayerService.isPlayingPodcast)
+                    if (_hasUsableWaveform && !widget.audioPlayerService.isPlayingSpokenWord)
                       WaveformProgressBar(
                         waveformData: _waveformData,
                         position: cappedPosition,
@@ -3373,6 +3540,16 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                         evhSeed: song.id,
                         isPlaying: widget.audioPlayerService.isPlaying,
                       )
+                    else if (chapterMode)
+                      ChapterScrubber(
+                        chapters: _chapters,
+                        position: cappedPosition,
+                        duration: duration,
+                        accent: widget.audioPlayerService.isPlayingPodcast
+                            ? Colors.orange
+                            : const Color(0xFF00d4ff),
+                        onSeek: (p) => widget.audioPlayerService.seek(p),
+                      )
                     else
                       // Clean slider — orange for podcasts, blue for music. If
                       // the podcast has chapter data, tick marks show where each
@@ -3381,7 +3558,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                         value: livePosition.inSeconds.toDouble(),
                         max: duration.inSeconds > 0 ? duration.inSeconds.toDouble() : 1,
                         onChanged: (v) => widget.audioPlayerService.seek(Duration(seconds: v.toInt())),
-                        chapters: widget.audioPlayerService.isPlayingPodcast ? _chapters : const [],
+                        chapters: widget.audioPlayerService.isPlayingSpokenWord ? _chapters : const [],
                         activeTrackColor: widget.audioPlayerService.isPlayingPodcast
                             ? Colors.orange
                             : const Color(0xFF00d4ff),
@@ -3390,6 +3567,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                             ? Colors.orange
                             : const Color(0xFF00d4ff),
                       ),
+                    if (!chapterMode)
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                       child: Row(
@@ -3410,10 +3588,16 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 );
               },
             ),
-            if (_chapters.isNotEmpty) ...[
+            // Chapter mode shows the chapter in the scrubber (with the list
+            // button), so the cards row goes on a phone: with both, the
+            // page had to scroll (Nov 24, 2026).
+            if (_chapters.isNotEmpty &&
+                !(widget.audioPlayerService.isPlayingSpokenWord &&
+                    _chapters.length >= 2)) ...[
               const SizedBox(height: 8),
               _buildChaptersRow(),
-            ],
+            ] else if (_chapters.isNotEmpty)
+              _buildDownloadIndicator(),
             const SizedBox(height: 4),
             _buildMobileControls(isPlaying),
             const SizedBox(height: 8),
@@ -3430,7 +3614,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   // window height. In a short window the spacers hit zero and the bottom
   // (the volume slider) went off the screen (Nov 23, 2026, Linux Mint).
   // Below this height the whole column scales down evenly to fit instead,
-  // like the ELKO cast screen's zoom; taller windows are untouched. Measured
+  // like the the TV PC cast screen's zoom; taller windows are untouched. Measured
   // below the toolbar (the top padding stays unscaled, or the content would
   // slide under the AppBar).
   static const double _desktopDesignHeight = 840;
@@ -3443,11 +3627,63 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     Duration duration,
   ) {
     // Extra top padding to account for AppBar since body extends behind it
-    final topPadding = MediaQuery.of(context).padding.top + kToolbarHeight;
+    final mq = MediaQuery.of(context);
+    final topPadding = mq.padding.top + kToolbarHeight;
+    // Phone in landscape: keep the cover clear of the camera cutout.
     return Padding(
-      padding: EdgeInsets.only(left: 20, right: 20, top: topPadding),
+      padding: EdgeInsets.only(
+          left: 20 + mq.padding.left, right: 20 + mq.padding.right, top: topPadding),
       child: LayoutBuilder(
         builder: (context, c) {
+          // Wide but short (Mint at 2x: ~575 pt tall): the stacked layout
+          // had to be shrunk to ~2/3, cover included, which left a small
+          // cover in a lot of empty space (simpson1045, Dec 4, 2026: "the whole
+          // screen needs a resize"). Side by side instead: the cover gets
+          // the full height on the left, everything else full size on the
+          // right, nothing scaled.
+          if (c.hasBoundedHeight &&
+              c.maxHeight < _desktopDesignHeight &&
+              c.maxWidth >= c.maxHeight * 1.5) {
+            var art = c.maxHeight - 40;
+            if (art > c.maxWidth * 0.45) art = c.maxWidth * 0.45;
+            if (art > 640) art = 640;
+            if (art < 160) art = 160;
+            final rightDesign = _isMobile ? 470.0 : 520.0; // no volume row on phones
+            final right = _buildDesktopColumn(
+                song, art, isPlaying, position, duration,
+                showArtwork: false);
+            // The right column is exactly the cover's height and centered
+            // beside it, so "Playing from" lines up with the cover's top and
+            // the volume slider with its bottom (simpson1045, Dec 7: "line it up").
+            return Row(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(28, 0, 36, 0),
+                  child: _desktopArtwork(song, art),
+                ),
+                Expanded(
+                  child: SizedBox(
+                    height: art,
+                    child: LayoutBuilder(
+                    builder: (context, rc) {
+                      if (rc.maxHeight >= rightDesign) return right;
+                      final s = rc.maxHeight / rightDesign;
+                      return FittedBox(
+                        fit: BoxFit.contain,
+                        alignment: Alignment.topCenter,
+                        child: SizedBox(
+                          width: rc.maxWidth / s,
+                          height: rightDesign,
+                          child: right,
+                        ),
+                      );
+                    },
+                  ),
+                  ),
+                ),
+              ],
+            );
+          }
           final column =
               _buildDesktopColumn(song, artworkSize, isPlaying, position, duration);
           if (!c.hasBoundedHeight || c.maxHeight >= _desktopDesignHeight) {
@@ -3468,13 +3704,30 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     );
   }
 
+  /// The desktop cover (tap = full-size view), shared by both layouts.
+  Widget _desktopArtwork(Song song, double size) {
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 500),
+      child: GestureDetector(
+        key: ValueKey(song.albumId),
+        onTap: () => _showFullArtwork(song.albumId, artworkUrl: _artworkUrlForSong(song)),
+        child: _ArtworkWithHover(
+          artworkUrl: _artworkUrlForSong(song, fit: size),
+          onTap: () => _showFullArtwork(song.albumId, artworkUrl: _artworkUrlForSong(song)),
+          size: size,
+        ),
+      ),
+    );
+  }
+
   Widget _buildDesktopColumn(
     Song song,
     double artworkSize,
     bool isPlaying,
     Duration position,
-    Duration duration,
-  ) {
+    Duration duration, {
+    bool showArtwork = true,
+  }) {
     return Column(
         children: [
           // Remote-control badge in-flow at the top (no space when idle).
@@ -3497,25 +3750,23 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               ),
             ),
           const Spacer(flex: 2),
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 500),
-            child: GestureDetector(
-              key: ValueKey(song.albumId),
-              onTap: () => _showFullArtwork(song.albumId, artworkUrl: _artworkUrlForSong(song)),
-              child: _ArtworkWithHover(
-                artworkUrl: _artworkUrlForSong(song),
-                onTap: () => _showFullArtwork(song.albumId, artworkUrl: _artworkUrlForSong(song)),
-                size: artworkSize,
-              ),
-            ),
-          ),
-          const Spacer(flex: 2),
+          if (showArtwork) ...[
+            _desktopArtwork(song, artworkSize),
+            const Spacer(flex: 2),
+          ],
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8),
             child: Stack(
               alignment: Alignment.center,
               children: [
-                Center(
+                // The title gets its own lane between 👎 and ♥: a long one
+                // ("Danger Zone (From "Top Gun" Original Soundtrack)")
+                // scrolled underneath both buttons in the narrower
+                // side-by-side column (simpson1045, Dec 7, 2026).
+                Padding(
+                  padding: EdgeInsets.symmetric(
+                      horizontal: song.isSpokenWord ? 0 : 52),
+                  child: Center(
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 500),
                     child: GestureDetector(
@@ -3554,13 +3805,14 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                       ),
                     ),
                   ),
+                  ),
                 ),
-                if (!song.isPodcast)
+                if (!song.isSpokenWord)
                   Positioned(
                     right: 0,
                     child: _buildFavoriteButton(song, 28),
                 ),
-                if (!song.isPodcast)
+                if (!song.isSpokenWord)
                   Positioned(
                     left: 0,
                     child: _buildNotNowButton(song, 26),
@@ -3629,9 +3881,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                   livePosition.inMilliseconds > duration.inMilliseconds
                       ? duration
                       : livePosition;
+              // Chapters (books, chaptered podcasts): a chapter scrubber + a thin
+              // whole-book bar instead of one long bar.
+              final chapterMode =
+                  widget.audioPlayerService.isPlayingSpokenWord && _chapters.length >= 2;
               return Column(
                 children: [
-                  if (_hasUsableWaveform && !widget.audioPlayerService.isPlayingPodcast)
+                  if (_hasUsableWaveform && !widget.audioPlayerService.isPlayingSpokenWord)
                     WaveformProgressBar(
                       waveformData: _waveformData,
                       position: cappedPosition,
@@ -3648,12 +3904,22 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                       evhSeed: song.id,
                       isPlaying: widget.audioPlayerService.isPlaying,
                     )
+                  else if (chapterMode)
+                    ChapterScrubber(
+                      chapters: _chapters,
+                      position: cappedPosition,
+                      duration: duration,
+                      accent: widget.audioPlayerService.isPlayingPodcast
+                          ? Colors.orange
+                          : const Color(0xFF00d4ff),
+                      onSeek: (p) => widget.audioPlayerService.seek(p),
+                    )
                   else
                     ChapteredSlider(
                       value: livePosition.inSeconds.toDouble(),
                       max: duration.inSeconds > 0 ? duration.inSeconds.toDouble() : 1,
                       onChanged: (v) => widget.audioPlayerService.seek(Duration(seconds: v.toInt())),
-                      chapters: widget.audioPlayerService.isPlayingPodcast ? _chapters : const [],
+                      chapters: widget.audioPlayerService.isPlayingSpokenWord ? _chapters : const [],
                       activeTrackColor: widget.audioPlayerService.isPlayingPodcast
                           ? Colors.orange
                           : const Color(0xFF00d4ff),
@@ -3662,6 +3928,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                           ? Colors.orange
                           : const Color(0xFF00d4ff),
                     ),
+                  if (!chapterMode)
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     child: Row(
@@ -3691,6 +3958,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           const SizedBox(height: 8),
           _buildSecondaryControls(),
           const Spacer(flex: 1),
+          // Phones (landscape) use the hardware volume buttons.
+          if (!_isMobile)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 40),
             child: Row(
@@ -3720,7 +3989,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
   // Mobile: All controls in one row
   Widget _buildMobileControls(bool isPlaying) {
-    final isPodcast = widget.audioPlayerService.isPlayingPodcast;
+    final isPodcast = widget.audioPlayerService.isPlayingSpokenWord;
 
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -3876,7 +4145,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           ),
         ),
         // Lyrics (hidden for podcasts)
-        if (!widget.audioPlayerService.isPlayingPodcast)
+        if (!widget.audioPlayerService.isPlayingSpokenWord)
         IconButton(
           icon: Icon(
             Icons.lyrics,
@@ -3909,15 +4178,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           iconSize: 22,
           padding: EdgeInsets.zero,
           constraints: const BoxConstraints(),
-          onPressed: () {
-            Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (context) =>
-                    QueueScreen(audioPlayerService: widget.audioPlayerService),
-              ),
-            );
-          },
+          onPressed: _openQueue,
         ),
       ],
     );
@@ -3925,7 +4186,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
   // Desktop: Main playback controls only
   Widget _buildPlaybackControls(bool isPlaying, bool isBuffering) {
-    final isPodcast = widget.audioPlayerService.isPlayingPodcast;
+    final isPodcast = widget.audioPlayerService.isPlayingSpokenWord;
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
@@ -3995,7 +4256,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   }
 
   Widget _buildSecondaryControls() {
-    final isPodcast = widget.audioPlayerService.isPlayingPodcast;
+    final isPodcast = widget.audioPlayerService.isPlayingSpokenWord;
     return Wrap(
       alignment: WrapAlignment.center,
       spacing: _isMobile ? 4 : 10,
@@ -4295,7 +4556,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                               return ClipRRect(
                                 borderRadius: BorderRadius.circular(4),
                                 child: CachedNetworkImage(
-                                  imageUrl: _apiService.getArtworkUrl(albumIds.first),
+                                  imageUrl: _apiService.getArtworkUrl(albumIds.first, fit: size),
                                   width: size,
                                   height: size,
                                   fit: BoxFit.cover,
@@ -4317,7 +4578,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                   physics: const NeverScrollableScrollPhysics(),
                                   children: albumIds.take(4).map((albumId) {
                                     return CachedNetworkImage(
-                                      imageUrl: _apiService.getArtworkUrl(albumId),
+                                      imageUrl: _apiService.getArtworkUrl(albumId, fit: size),
                                       fit: BoxFit.cover,
                                       placeholder: (context, url) => Container(color: const Color(0xFF1a2332)),
                                       errorWidget: (context, url, error) => Container(color: const Color(0xFF1a2332)),
@@ -4431,7 +4692,34 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     );
   }
 
+  void _openQueue() {
+    // A book's queue is just the book: for chaptered books and podcasts the
+    // queue button opens the chapter list instead (simpson1045, Nov 24, 2026).
+    if (widget.audioPlayerService.isPlayingSpokenWord && _chapters.length >= 2) {
+      _showChaptersSheet();
+      return;
+    }
+    final controlled = widget.audioPlayerService.controlledDeviceName;
+    if (controlled != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('The queue is on $controlled. Seeing it from here is '
+            'coming in a later update.'),
+      ));
+      return;
+    }
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) =>
+            QueueScreen(audioPlayerService: widget.audioPlayerService),
+      ),
+    );
+  }
+
   void _showSpeedDialog() {
+    // Local copy: while remote-controlling, the service reports the other
+    // device's speed about a second late, so the slider snapped back.
+    var speed = widget.audioPlayerService.playbackSpeed;
     showDialog(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -4466,7 +4754,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               const SizedBox(height: 16),
               // Speed display
               Text(
-                '${widget.audioPlayerService.playbackSpeed.toStringAsFixed(2)}x',
+                '${speed.toStringAsFixed(2)}x',
                 style: const TextStyle(
                   fontSize: 32,
                   fontWeight: FontWeight.bold,
@@ -4476,12 +4764,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               const SizedBox(height: 8),
               // Speed slider
               Slider(
-                value: widget.audioPlayerService.playbackSpeed,
+                value: speed,
                 min: 0.5,
                 max: 2.0,
                 divisions: 30, // 0.05 increments
                 activeColor: const Color(0xFF00d4ff),
                 onChanged: (value) {
+                  speed = value;
                   widget.audioPlayerService.setPlaybackSpeed(value);
                   setDialogState(() {});
                   setState(() {});
@@ -4516,6 +4805,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
               // Reset button
               TextButton(
                 onPressed: () {
+                  speed = 1.0;
                   widget.audioPlayerService.setPlaybackSpeed(1.0);
                   setDialogState(() {});
                   setState(() {});

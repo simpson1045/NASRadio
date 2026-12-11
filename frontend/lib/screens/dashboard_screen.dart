@@ -1,5 +1,9 @@
+import '../services/auth_http_client.dart';
 import '../layout_context.dart';
 import 'package:flutter/material.dart';
+import '../services/alarm_service.dart';
+import 'alarms_screen.dart';
+import 'wrapped_screen.dart';
 import '../utils/player_watch.dart';
 import 'dart:io' show Platform;
 import '../services/api_service.dart';
@@ -11,9 +15,7 @@ import 'now_playing_screen.dart';
 import 'recently_played_screen.dart';
 import 'most_played_screen.dart';
 import 'recently_added_screen.dart';
-import 'favorites_screen.dart';
 import '../screens/queue_screen.dart';
-import 'playlists_screen.dart';
 import 'rss_feeds_screen.dart';
 import 'podcast_discovery_screen.dart';
 import 'spotify_history_screen.dart';
@@ -24,6 +26,7 @@ import 'stations_screen.dart';
 import 'import_queue_screen.dart';
 import 'release_preview_screen.dart';
 import 'package:cached_network_image/cached_network_image.dart';
+import '../widgets/phone_menu.dart';
 import '../widgets/explicit_badge.dart';
 import '../widgets/hdcd_badge.dart';
 import '../widgets/surround_badge.dart';
@@ -32,10 +35,11 @@ import '../widgets/edition_badge.dart';
 import '../services/song_recognition_service.dart';
 import '../widgets/song_recognition_sheet.dart';
 import 'system_logs_screen.dart';
+import 'audiobooks_screen.dart';
 import 'frontend_logs_screen.dart';
 import '../main.dart' show globalWeatherService;
-import '../services/weather_service.dart';
 import '../services/update_service.dart';
+import '../widgets/snowfall.dart';
 
 class DashboardScreen extends StatefulWidget {
   final AudioPlayerService audioPlayerService;
@@ -51,7 +55,7 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> {
+class _DashboardScreenState extends State<DashboardScreen> with RequestScopeMixin {
   // Desktop restoration (DESKTOP_UX_SPEC.md, screen #2): tile + rail
   // sizes read the shell-level LayoutScope instead of hardcoding
   // phone dimensions. 5K panels get real tiles, phones keep 140.
@@ -62,14 +66,22 @@ class _DashboardScreenState extends State<DashboardScreen> {
   final ApiService _apiService = ApiService();
   final SongRecognitionService _recognitionService = SongRecognitionService();
   bool _weatherExpanded = false;
+  bool _statsExpanded = false;
+  String? _shower; // 'rain' / 'snow' while the Easter-egg shower runs
+  int _showerId = 0;
 
   Map<String, dynamic>? _stats;
   Map<String, dynamic>? _libraryStats;
   List<Song> _recentlyPlayed = [];
   List<Song> _mostPlayed = [];
   List<Album> _recentlyAdded = [];
-  Map<String, dynamic>? _favoritesCounts;
-  int _playlistCount = 0;
+  // Audiobooks tile: "Continue: <book>" while one is in progress, else the
+  // count. Loaded on its own so a books hiccup can't break the dashboard.
+  int? _bookCount;
+  String? _bookContinueTitle;
+  // Alarms tile (Android): the next ring, so 'is it armed?' is answered
+  // on Home instead of at the bottom of Settings (Dec 2, 2026).
+  String? _alarmSubtitle;
   List<Map<String, dynamic>> _upcomingReleases = [];
   List<Map<String, dynamic>> _recentReleases = [];
   bool _isLoading = true;
@@ -89,7 +101,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       final s = widget.audioPlayerService;
       return (s.currentSong?.id, s.isPlaying, s.isLoading, s.queue.length);
     });
-    _loadDashboardData();
+    scoped(_loadDashboardData);
     _lastKnownSongId = widget.audioPlayerService.currentSong?.id;
     widget.audioPlayerService.addListener(_updateState);
   }
@@ -138,11 +150,69 @@ class _DashboardScreenState extends State<DashboardScreen> {
     super.dispose();
   }
 
+  Future<void> _loadAlarmSummary() async {
+    if (!AlarmService.instance.supported) return;
+    try {
+      final alarms = await AlarmService.instance.load();
+      final on = alarms.where((a) => a.enabled).length;
+      final next = await AlarmService.instance.nextAlarmAt();
+      String text;
+      if (alarms.isEmpty) {
+        text = 'None set: tap to add one';
+      } else if (next == null) {
+        text = 'All off';
+      } else {
+        final now = DateTime.now();
+        final today = DateTime(now.year, now.month, now.day);
+        final day = DateTime(next.year, next.month, next.day);
+        const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+        final diff = day.difference(today).inDays;
+        final dayText = diff == 0
+            ? 'Today'
+            : diff == 1
+                ? 'Tomorrow'
+                : names[next.weekday - 1];
+        final h = next.hour % 12 == 0 ? 12 : next.hour % 12;
+        final m = next.minute.toString().padLeft(2, '0');
+        text = 'Next: $dayText $h:$m ${next.hour < 12 ? 'AM' : 'PM'}'
+            '${on > 1 ? ' · $on on' : ''}';
+      }
+      if (mounted) setState(() => _alarmSubtitle = text);
+    } catch (_) {
+      // Background start: the alarm channel isn't up yet. The tile still
+      // opens Alarms; the subtitle fills in on the next load.
+    }
+  }
+
+  Future<void> _loadBooksSummary() async {
+    try {
+      final data = await _apiService.getAudiobooks();
+      final books = (data['books'] as List?) ?? const [];
+      final cont = (data['continue'] as List?) ?? const [];
+      String? title;
+      if (cont.isNotEmpty) {
+        for (final b in books) {
+          if (b is Map && b['id'] == cont.first) {
+            title = b['title'] as String?;
+            break;
+          }
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _bookCount = books.length;
+        _bookContinueTitle = title;
+      });
+    } catch (_) {}
+  }
+
   Future<void> _loadDashboardData() async {
     setState(() {
       _isLoading = true;
       _error = null;
     });
+    _loadBooksSummary();
+    _loadAlarmSummary();
 
     try {
       // Load all dashboard data in parallel.
@@ -150,18 +220,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
       // don't show a row of 5-10 tiles spanning ~1500px out of 2500px+
       // and feel half-empty. Horizontal scroll handles the overflow
       // on any screen size.
+      // (Favorites counts + the playlist list went with their tiles,
+      // Dec 4, 2026: two fewer requests on every home open.)
       final results = await Future.wait([
         _apiService.getAnalyticsStats(),
         _apiService.getRecentlyPlayed(limit: 20),
         _apiService.getMostPlayed(limit: 30),
-        _apiService.getFavoritesCounts(),
         _apiService.getRecentlyAdded(days: 30, limit: 30),
         _apiService.getStats(),
-        _apiService.getPlaylists(),
         _apiService.getWhatsHappening(),
       ]);
 
-      final recentlyAddedData = results[4] as Map<String, dynamic>;
+      final recentlyAddedData = results[3] as Map<String, dynamic>;
       final recentlyAddedAlbums = (recentlyAddedData['albums'] as List)
           .map((json) => Album.fromJson(json))
           .toList();
@@ -170,11 +240,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
         _stats = results[0] as Map<String, dynamic>;
         _recentlyPlayed = results[1] as List<Song>;
         _mostPlayed = results[2] as List<Song>;
-        _favoritesCounts = results[3] as Map<String, dynamic>;
         _recentlyAdded = recentlyAddedAlbums;
-        _libraryStats = results[5] as Map<String, dynamic>;
-        _playlistCount = (results[6] as List).length;
-        final whatsHappening = results[7] as Map<String, dynamic>;
+        _libraryStats = results[4] as Map<String, dynamic>;
+        final whatsHappening = results[5] as Map<String, dynamic>;
         _upcomingReleases = List<Map<String, dynamic>>.from(
           whatsHappening['upcoming'] ?? [],
         );
@@ -184,6 +252,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         _isLoading = false;
       });
     } catch (e) {
+      if (!mounted) return; // left the screen (its load is cancelled)
       setState(() {
         _error = e.toString();
         _isLoading = false;
@@ -275,6 +344,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       builder: (context, child) {
         return Scaffold(
           appBar: AppBar(
+            leading: phoneMenuLeading(context),
             title: Row(
               children: [
                 Text(
@@ -284,8 +354,54 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     fontWeight: FontWeight.bold,
                   ),
                 ),
-                const SizedBox(width: 8),
-                Icon(_getGreetingIcon(), color: _getGreetingColor(), size: 24),
+                const SizedBox(width: 10),
+                // Weather rides in the app bar now (the big card is gone);
+                // tap it for feels-like / humidity / wind.
+                Flexible(
+                  child: ListenableBuilder(
+                    listenable: globalWeatherService,
+                    builder: (context, _) {
+                      final w = globalWeatherService.enabled
+                          ? globalWeatherService.currentWeather
+                          : null;
+                      // No weather here (off, or no location): show nothing.
+                      // The old time-of-day sun sat where the weather goes
+                      // and read as "sunny" in a snowstorm (Mint, Dec 4).
+                      if (w == null) return const SizedBox.shrink();
+                      final wide = MediaQuery.of(context).size.width > 700;
+                      final temp = w.temperatureF != null
+                          ? '${w.temperatureF!.round()}°'
+                          : '';
+                      return GestureDetector(
+                        // Easter egg: raining or snowing out there? A tap
+                        // is just a short shower (opening the details on the
+                        // same tap made the page jump under the snow, simpson1045
+                        // Dec 4). Otherwise a tap opens the details; press
+                        // and hold always does.
+                        onTap: () => setState(() {
+                          final p = globalWeatherService.precipitation;
+                          if (p != null) {
+                            _shower = p;
+                            _showerId++;
+                          } else {
+                            _weatherExpanded = !_weatherExpanded;
+                          }
+                        }),
+                        onLongPress: () => setState(
+                            () => _weatherExpanded = !_weatherExpanded),
+                        child: Text(
+                          wide
+                              ? '${w.emoji} $temp  ${w.description}'
+                              : '${w.emoji} $temp',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 15, color: Colors.white70),
+                        ),
+                      );
+                    },
+                  ),
+                ),
               ],
             ),
             backgroundColor: const Color(0xFF0d1b2a),
@@ -374,21 +490,104 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 )
               : RefreshIndicator(
                   onRefresh: _loadDashboardData,
-                  child: SingleChildScrollView(
+                  child: Stack(children: [
+                  SingleChildScrollView(
                     physics: const AlwaysScrollableScrollPhysics(),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        // Weather Widget
-                        _buildWeatherWidget(),
+                        // Dec 4, 2026 declutter (simpson1045: "too busy... you have to
+                        // scroll forever"): weather lives in the app bar (tap it
+                        // for details), stats are one tappable line, the 11 big
+                        // tiles are one sideways-scrolling row, and Continue
+                        // Listening comes right after them.
+                        // Re-checked on every weather update: decided once,
+                        // turning weather on left the full card stuck open
+                        // after the reading arrived (Mint, Dec 4, 2026).
+                        ListenableBuilder(
+                          listenable: globalWeatherService,
+                          builder: (context, _) =>
+                              _weatherExpanded ||
+                                      globalWeatherService.currentWeather == null
+                                  ? _buildWeatherWidget()
+                                  : const SizedBox.shrink(),
+                        ),
 
-                        // Stats Header
-                        _buildStatsHeader(),
+                        _statsExpanded
+                            ? GestureDetector(
+                                onTap: () => setState(() => _statsExpanded = false),
+                                child: _buildStatsHeader(),
+                              )
+                            : _buildStatsLine(),
+
+                        if (WrappedScreen.inSeason) _buildWrappedBanner(),
+
+                        const SizedBox(height: 12),
 
                         // Quick Access Row
                         _buildQuickAccessRow(),
 
                         const SizedBox(height: 16),
+
+                        // Continue Listening
+                        if (_recentlyPlayed.isNotEmpty) ...[
+                          _buildSectionHeader(
+                            'Continue Listening',
+                            onViewAll: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (context) => RecentlyPlayedScreen(
+                                    audioPlayerService:
+                                        widget.audioPlayerService,
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                          _buildRecentlyPlayed(),
+                          const SizedBox(height: 24),
+                        ],
+
+                        // Recently Added
+                        if (_recentlyAdded.isNotEmpty) ...[
+                          _buildSectionHeader(
+                            'Recently Added',
+                            onViewAll: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (context) => RecentlyAddedScreen(
+                                    audioPlayerService:
+                                        widget.audioPlayerService,
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                          _buildRecentlyAdded(),
+                          const SizedBox(height: 24),
+                        ],
+
+                        // Most Played
+                        if (_mostPlayed.isNotEmpty) ...[
+                          _buildSectionHeader(
+                            'Most Played',
+                            onViewAll: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (context) => MostPlayedScreen(
+                                    audioPlayerService:
+                                        widget.audioPlayerService,
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                          _buildMostPlayed(),
+                          const SizedBox(height: 24),
+                        ],
 
                         // What's Happening - Coming Soon
                         if (_upcomingReleases.isNotEmpty) ...[
@@ -435,68 +634,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           _buildReleaseRow(_recentReleases, isUpcoming: false),
                           const SizedBox(height: 24),
                         ],
-
-                        // Continue Listening
-                        if (_recentlyPlayed.isNotEmpty) ...[
-                          _buildSectionHeader(
-                            'Continue Listening',
-                            onViewAll: () {
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (context) => RecentlyPlayedScreen(
-                                    audioPlayerService:
-                                        widget.audioPlayerService,
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                          _buildRecentlyPlayed(),
-                          const SizedBox(height: 24),
-                        ],
-
-                        // Most Played
-                        if (_mostPlayed.isNotEmpty) ...[
-                          _buildSectionHeader(
-                            'Most Played',
-                            onViewAll: () {
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (context) => MostPlayedScreen(
-                                    audioPlayerService:
-                                        widget.audioPlayerService,
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                          _buildMostPlayed(),
-                          const SizedBox(height: 24),
-                        ],
-
-                        // Recently Added
-                        if (_recentlyAdded.isNotEmpty) ...[
-                          _buildSectionHeader(
-                            'Recently Added',
-                            onViewAll: () {
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (context) => RecentlyAddedScreen(
-                                    audioPlayerService:
-                                        widget.audioPlayerService,
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                          _buildRecentlyAdded(),
-                        ],
                       ],
                     ),
                   ),
+                  // The tap-the-weather shower: a few seconds, then gone.
+                  // Drawn over the page but never in the way of a tap.
+                  if (_shower != null)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: WeatherShower(
+                          key: ValueKey(_showerId),
+                          rain: _shower == 'rain',
+                          onDone: () {
+                            if (mounted) setState(() => _shower = null);
+                          },
+                        ),
+                      ),
+                    ),
+                  ]),
                 ),
           floatingActionButton:
               widget.audioPlayerService.currentSong == null &&
@@ -983,7 +1138,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       top: Radius.circular(8),
                     ),
                     child: CachedNetworkImage(
-                      imageUrl: _apiService.getArtworkUrl(song.albumId),
+                      imageUrl: _apiService.getArtworkUrl(song.albumId, fit: _tile),
                       width: _tile,
                       height: _tile,
                       fit: BoxFit.cover,
@@ -1091,7 +1246,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           top: Radius.circular(8),
                         ),
                         child: CachedNetworkImage(
-                          imageUrl: _apiService.getArtworkUrl(song.albumId),
+                          imageUrl: _apiService.getArtworkUrl(song.albumId, fit: _tile),
                           width: _tile,
                           height: _tile,
                           fit: BoxFit.cover,
@@ -1252,23 +1407,62 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   bool get _isMobile => Platform.isAndroid || Platform.isIOS;
 
+  // ── Quick access: one sideways-scrolling row (Dec 4, 2026) ───────────────
+  // Was 11 full-width tiles (simpson1045: "you have to scroll forever"). Ordered by
+  // use; chips sized so the last one on a phone is cut in half, the cue that
+  // the row scrolls. Favorites and Playlists dropped: they're in the nav bar.
   Widget _buildQuickAccessRow() {
-    final songCount = _favoritesCounts?['songs'] ?? 0;
-    final albumCount = _favoritesCounts?['albums'] ?? 0;
-    final artistCount = _favoritesCounts?['artists'] ?? 0;
-    final totalFavorites = songCount + albumCount + artistCount;
-
-    final tiles = [
+    String? alarmNext = _alarmSubtitle;
+    if (alarmNext != null && alarmNext.startsWith('Next: ')) {
+      alarmNext = alarmNext.substring(6);
+    }
+    final chips = <Widget>[
+      if (AlarmService.instance.supported)
+        _buildQuickAccessTile(
+          icon: Icons.alarm,
+          iconColor: const Color(0xFFFFB74D),
+          title: 'Alarms',
+          subtitle: alarmNext,
+          onTap: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const AlarmsScreen()),
+            ).then((_) => _loadAlarmSummary());
+          },
+        ),
       _buildQuickAccessTile(
-        icon: Icons.favorite,
-        iconColor: Colors.red,
-        title: 'Favorites',
-        subtitle: totalFavorites > 0 ? '$totalFavorites items' : 'None yet',
+        icon: Icons.menu_book,
+        iconColor: const Color(0xFF4db6ac),
+        title: 'Audiobooks',
+        subtitle: _bookContinueTitle ??
+            (_bookCount == null ? null : '$_bookCount books'),
         onTap: () {
           Navigator.push(
             context,
             MaterialPageRoute(
-              builder: (context) => FavoritesScreen(
+              builder: (context) => Scaffold(
+                backgroundColor: const Color(0xFF0a1929),
+                appBar: AppBar(
+                  title: const Text('Audiobooks'),
+                  backgroundColor: const Color(0xFF0d1b2a),
+                ),
+                body: AudiobooksScreen(
+                  audioPlayerService: widget.audioPlayerService,
+                ),
+              ),
+            ),
+          ).then((_) => _loadBooksSummary());
+        },
+      ),
+      _buildQuickAccessTile(
+        icon: Icons.podcasts,
+        iconColor: Colors.orange,
+        title: 'Podcasts',
+        onTap: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (context) => PodcastDiscoveryScreen(
                 audioPlayerService: widget.audioPlayerService,
               ),
             ),
@@ -1279,7 +1473,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
         icon: Icons.radio,
         iconColor: const Color(0xFFff4081),
         title: 'Stations',
-        subtitle: 'Live internet radio',
         onTap: () {
           Navigator.push(
             context,
@@ -1295,7 +1488,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
         icon: Icons.cloud_download,
         iconColor: const Color(0xFF00d4ff),
         title: 'Get Music',
-        subtitle: 'Search & download',
         onTap: () {
           Navigator.push(
             context,
@@ -1308,26 +1500,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
         },
       ),
       _buildQuickAccessTile(
-        icon: Icons.downloading,
-        iconColor: Colors.orange,
-        title: 'Downloads',
-        subtitle: 'Transmission queue',
-        onTap: () {
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => DownloadsScreen(
-                audioPlayerService: widget.audioPlayerService,
-              ),
-            ),
-          );
-        },
-      ),
-      _buildQuickAccessTile(
         icon: Icons.inbox,
         iconColor: Colors.purple,
         title: 'Import',
-        subtitle: 'Pending albums',
         onTap: () {
           Navigator.push(
             context,
@@ -1340,9 +1515,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
         },
       ),
       _buildQuickAccessTile(
+        icon: Icons.downloading,
+        iconColor: Colors.orange,
+        title: 'Downloads',
+        onTap: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (context) => DownloadsScreen(
+                audioPlayerService: widget.audioPlayerService,
+              ),
+            ),
+          );
+        },
+      ),
+      _buildQuickAccessTile(
         imagePath: 'assets/images/spotify_logo.png',
         iconColor: const Color(0xFF1DB954),
-        title: 'Spotify History',
+        title: 'Spotify',
         subtitle: '10 years',
         onTap: () {
           Navigator.push(
@@ -1355,103 +1545,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
           );
         },
       ),
-      _buildQuickAccessTile(
-        icon: Icons.playlist_play,
-        iconColor: const Color(0xFF9c27b0),
-        title: 'Playlists',
-        subtitle: '$_playlistCount playlists',
-        onTap: () {
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => PlaylistsScreen(
-                audioPlayerService: widget.audioPlayerService,
-              ),
-            ),
-          );
-        },
-      ),
-      _buildQuickAccessTile(
-        icon: Icons.podcasts,
-        iconColor: Colors.orange,
-        title: 'Podcasts',
-        subtitle: 'Discover & listen',
-        onTap: () {
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => PodcastDiscoveryScreen(
-                audioPlayerService: widget.audioPlayerService,
-              ),
-            ),
-          );
-        },
-      ),
     ];
 
-    // On mobile, use a column layout
-    if (_isMobile) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Column(
-          children: [
-            for (int i = 0; i < tiles.length; i++) ...[
-              if (i > 0) const SizedBox(height: 8),
-              tiles[i],
-            ],
-          ],
-        ),
-      );
-    }
-
-    // On desktop, use grid layout — columns scale with viewport width.
-    // 3 columns at <1400px (16:9 1080p / 1440p), 4 at 1400-2000px (4K),
-    // 5 at >2000px (ultrawide). Without this, ultrawides showed three
-    // tiles spanning ~2500px each and the dashboard felt very empty.
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final w = constraints.maxWidth;
-          int columns;
-          if (w > 2000) {
-            columns = 5;
-          } else if (w > 1400) {
-            columns = 4;
-          } else {
-            columns = 3;
-          }
-
-          final rows = <Widget>[];
-          for (int i = 0; i < tiles.length; i += columns) {
-            final rowTiles = tiles.sublist(
-              i,
-              (i + columns).clamp(0, tiles.length),
-            );
-            rows.add(Row(
-              children: [
-                for (int j = 0; j < rowTiles.length; j++) ...[
-                  if (j > 0) const SizedBox(width: 12),
-                  Expanded(child: rowTiles[j]),
-                ],
-                // Fill remaining slots in incomplete trailing row.
-                for (int j = rowTiles.length; j < columns; j++) ...[
-                  const SizedBox(width: 12),
-                  const Expanded(child: SizedBox()),
-                ],
-              ],
-            ));
-          }
-
-          return Column(
-            children: [
-              for (int i = 0; i < rows.length; i++) ...[
-                if (i > 0) const SizedBox(height: 12),
-                rows[i],
-              ],
-            ],
-          );
-        },
+    return SizedBox(
+      height: 88,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
+        children: chips,
       ),
     );
   }
@@ -1461,71 +1562,175 @@ class _DashboardScreenState extends State<DashboardScreen> {
     String? imagePath,
     required Color iconColor,
     required String title,
-    required String subtitle,
+    String? subtitle,
     required VoidCallback onTap,
   }) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(12),
-        child: Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [
-                iconColor.withOpacity(0.15),
-                iconColor.withOpacity(0.05),
-              ],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            width: 90,
+            padding: const EdgeInsets.fromLTRB(8, 10, 8, 8),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [
+                  iconColor.withOpacity(0.18),
+                  iconColor.withOpacity(0.05),
+                ],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: iconColor.withOpacity(0.35), width: 1),
             ),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: iconColor.withOpacity(0.3), width: 1),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: iconColor.withOpacity(0.2),
-                  borderRadius: BorderRadius.circular(10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    color: iconColor.withOpacity(0.22),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: imagePath != null
+                      ? Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: Image.asset(imagePath, fit: BoxFit.contain),
+                        )
+                      : Icon(icon, color: iconColor, size: 17),
                 ),
-                child: imagePath != null
-                    ? Padding(
-                        padding: const EdgeInsets.all(8),
-                        child: Image.asset(imagePath, fit: BoxFit.contain),
-                      )
-                    : Icon(icon, color: iconColor, size: 22),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white,
-                      ),
-                    ),
-                    Text(
-                      subtitle,
-                      style: TextStyle(fontSize: 11, color: Colors.grey[400]),
-                    ),
+                const Spacer(),
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
+                Text(
+                  subtitle ?? '',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 10, color: Colors.grey[400]),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// One tappable line instead of the big stats card (tap = the full card).
+  Widget _buildStatsLine() {
+    final wide = MediaQuery.of(context).size.width > 700;
+    final totalPlays = (_stats?['total_plays'] ?? 0) as num;
+    final top = _stats?['most_played_artist'];
+    final topName = top is Map ? top['name'] as String? : top as String?;
+    const bold = TextStyle(fontWeight: FontWeight.bold);
+    return GestureDetector(
+      onTap: () => setState(() => _statsExpanded = true),
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1a2332).withOpacity(0.6),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFF00d4ff).withOpacity(0.25)),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.library_music, color: Color(0xFF00d4ff), size: 18),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text.rich(
+                TextSpan(children: [
+                  TextSpan(
+                      text: _formatNumber(_libraryStats?['songs'] ?? 0),
+                      style: bold),
+                  const TextSpan(text: ' songs · '),
+                  if (wide) ...[
+                    TextSpan(
+                        text: _formatNumber(_libraryStats?['albums'] ?? 0),
+                        style: bold),
+                    const TextSpan(text: ' albums · '),
+                    TextSpan(
+                        text: _formatNumber(_libraryStats?['artists'] ?? 0),
+                        style: bold),
+                    const TextSpan(text: ' artists · '),
                   ],
-                ),
+                  TextSpan(
+                      text: wide ? '$totalPlays' : _formatNumber(totalPlays.toInt()),
+                      style: bold),
+                  const TextSpan(text: ' plays'),
+                  if (topName != null && topName.isNotEmpty) ...[
+                    const TextSpan(text: ' · '),
+                    const WidgetSpan(
+                      alignment: PlaceholderAlignment.middle,
+                      child: Icon(Icons.star, color: Color(0xFF00d4ff), size: 15),
+                    ),
+                    TextSpan(text: ' $topName', style: bold),
+                  ],
+                ]),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white70, fontSize: 13),
               ),
-              Icon(
-                Icons.chevron_right,
-                color: iconColor.withOpacity(0.7),
-                size: 20,
+            ),
+            Icon(Icons.chevron_right,
+                color: const Color(0xFF00d4ff).withOpacity(0.7), size: 20),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// December and January: a slim banner instead of a full tile.
+  Widget _buildWrappedBanner() {
+    return GestureDetector(
+      onTap: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+              builder: (_) => WrappedScreen(year: WrappedScreen.seasonYear)),
+        );
+      },
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(colors: [
+            const Color(0xFFa855f7).withOpacity(0.35),
+            const Color(0xFF6366f1).withOpacity(0.15),
+          ]),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFa855f7).withOpacity(0.45)),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.auto_awesome, color: Color(0xFFd8b4fe), size: 20),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Your ${WrappedScreen.seasonYear} Wrapped is ready',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.bold),
               ),
-            ],
-          ),
+            ),
+            const Icon(Icons.chevron_right, color: Color(0xFFd8b4fe), size: 20),
+          ],
         ),
       ),
     );
@@ -1765,7 +1970,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(8),
                       child: CachedNetworkImage(
-                        imageUrl: _apiService.getArtworkUrl(album.id),
+                        imageUrl: _apiService.getArtworkUrl(album.id, fit: _tile),
                         width: _tile,
                         height: _tile,
                         fit: BoxFit.cover,

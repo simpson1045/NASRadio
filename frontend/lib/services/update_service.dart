@@ -93,10 +93,14 @@ class UpdateService {
               : Platform.isMacOS
                   ? 'macos_size'
                   : 'android_size';
-      // No Mac build in this release (macos_size 0) = no update for this
-      // Mac. Without this the Mac would be offered the Android APK.
-      if (Platform.isMacOS && ((data['macos_size'] as num?)?.toInt() ?? 0) == 0) {
-        log.info('Update v$serverVersion+$serverBuild has no macOS build; skipping');
+      // No build for this platform in this release (its size 0) = no update
+      // here. Without this the Mac was offered the Android APK, and a Linux
+      // machine would download the previous release's file and be offered
+      // the "new" build forever (Dec 7, 2026: the dev PC's WSL broke and build
+      // 242 shipped no Linux file).
+      if ((Platform.isMacOS || Platform.isLinux || Platform.isWindows) &&
+          ((data[sizeKey] as num?)?.toInt() ?? 0) == 0) {
+        log.info('Update v$serverVersion+$serverBuild has no build for this platform; skipping');
         return null;
       }
       log.info(

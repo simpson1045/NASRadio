@@ -24,7 +24,7 @@ class AuthService extends ChangeNotifier {
   // Linux: values go into the keyring as "b64:<base64>". Nov 24, 2026: the
   // stored item held raw newlines, and a no-password GNOME login keyring is a
   // plaintext file that writes secret= values unescaped, so the next load
-  // rejected Matt's whole login keyring. The newlines came from the plugin's
+  // rejected simpson1045's whole login keyring. The newlines came from the plugin's
   // pretty-printed JSON (patched in third_party/); base64 also keeps any
   // value we store to one line of [A-Za-z0-9+/=]. Older raw values still
   // read, and init() rewrites them in this form.

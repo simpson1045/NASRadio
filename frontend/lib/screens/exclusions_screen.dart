@@ -76,9 +76,12 @@ class _ExclusionsScreenState extends State<ExclusionsScreen> {
   Future<void> _restoreSelected() async {
     final count = _selectedIds.length;
     try {
-      for (final id in _selectedIds) {
+      // A confirmed restore finishes even if you leave (half a selection
+      // restored would be worse); just don't touch the gone screen after.
+      for (final id in _selectedIds.toList()) {
         await _apiService.restoreExcludedPath(id);
       }
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -93,6 +96,7 @@ class _ExclusionsScreenState extends State<ExclusionsScreen> {
       });
       _loadExclusions();
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Failed to restore: $e'),
@@ -113,6 +117,7 @@ class _ExclusionsScreenState extends State<ExclusionsScreen> {
       );
       _loadExclusions();
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Failed to restore: $e'),

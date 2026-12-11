@@ -296,7 +296,7 @@ class _TvLibraryScreenState extends State<TvLibraryScreen> {
       itemBuilder: (context, i) {
         final a = _albums![i];
         return _LibraryCard(
-          imageUrl: _apiService.getArtworkUrl(a.id),
+          imageUrl: _apiService.getArtworkUrl(a.id, fit: 260),
           title: a.title,
           subtitle: a.artistName,
           fallbackIcon: Icons.album,
@@ -638,7 +638,7 @@ class _AlbumArtImage extends StatelessWidget {
   Widget build(BuildContext context) {
     final apiService = ApiService();
     return CachedNetworkImage(
-      imageUrl: apiService.getArtworkUrl(albumId),
+      imageUrl: apiService.getArtworkUrl(albumId, fit: 260),
       fit: BoxFit.cover,
       placeholder: (_, __) => Container(color: const Color(0xFF1a2332)),
       errorWidget: (_, __, ___) =>

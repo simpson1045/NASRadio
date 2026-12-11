@@ -19,10 +19,15 @@ from datetime import datetime, timedelta
 from app.genre_fetcher import _mb_get
 
 CACHE_DAYS = 7
+CACHE_VERSION = 2  # 2: CD / Digital types + per-type ids (older rows refetch)
 MAX_PAGES = 5  # 500 releases; the biggest albums (Thriller...) have ~400
 
 # (key, label shown in the app), in display order
 EDITION_TYPES = [
+    # Plain CD / digital too (Dec 4, 2026): with only special formats listed,
+    # simpson1045's TSO CD showed just "Vinyl", as if vinyl were the only edition.
+    ("cd", "CD"),
+    ("digital", "Digital"),
     ("atmos", "Dolby Atmos"),
     ("surround", "5.1 / Surround"),
     ("sacd", "SACD"),
@@ -52,6 +57,11 @@ def classify_text(text, formats=(), country=""):
     fmts = " ".join(f.lower() for f in formats if f)
     blob = f"{t} {fmts}"
     types = []
+    # Formats only: a title's "CD 2" or "bonus CD" isn't a CD release.
+    if re.search(r"\bcd\b", fmts) or "hdcd" in fmts:
+        types.append("cd")
+    if "digital media" in fmts:
+        types.append("digital")
     if "atmos" in blob:
         types.append("atmos")
     if _SURROUND.search(blob):
@@ -137,11 +147,14 @@ def fetch_editions(release_group_mbid):
         "releases_listed": len(entries),
         "types": [
             {"key": k, "label": label, "count": len(by_type[k]),
-             "releases": by_type[k][:25]}
+             "releases": by_type[k][:25],
+             # every id, so an album's linked release can be matched (owned)
+             "ids": [e["id"] for e in by_type[k]]}
             for k, label in EDITION_TYPES
             if by_type[k]
         ],
         "fetched_at": datetime.utcnow().isoformat() + "Z",
+        "v": CACHE_VERSION,
     }
 
 
@@ -186,9 +199,13 @@ def get_editions(db, release_group_mbid, refresh=False, fetch=True):
         )
         row = cursor.fetchone()
         fresh = row and row["fetched_at"] > datetime.utcnow() - timedelta(days=CACHE_DAYS)
+        data = None
+        if row:
+            data = row["data"] if isinstance(row["data"], dict) else json.loads(row["data"])
+            if data.get("v") != CACHE_VERSION:
+                fresh = False  # older shape: refetch when allowed
         if row and (fresh or not fetch) and not refresh:
-            data = row["data"]
-            return data if isinstance(data, dict) else json.loads(data)
+            return data
         if not fetch:
             return None
     finally:
@@ -340,7 +357,8 @@ def album_editions(db, album_id, refresh=False):
     try:
         cursor.execute(
             """
-            SELECT al.id, al.title, al.release_group_mbid, ar.name AS artist
+            SELECT al.id, al.title, al.release_group_mbid, al.mb_release_id,
+                   ar.name AS artist
             FROM albums al JOIN artists ar ON ar.id = al.artist_id
             WHERE al.id = %s
             """,
@@ -364,7 +382,17 @@ def album_editions(db, album_id, refresh=False):
                 "owned": owned, "note": "MusicBrainz didn't answer; try again later"}
     out = dict(data)
     out["album_id"] = album_id
+    # The release this album is linked to is yours too (its CD, digital,
+    # vinyl... type), not just what the files and titles say.
+    rel = album.get("mb_release_id")
+    if rel:
+        for t in out["types"]:
+            if rel in (t.get("ids") or []) and t["key"] not in owned:
+                owned.append(t["key"])
+        owned = [k for k, _ in EDITION_TYPES if k in owned]
     out["owned"] = owned
+    # The app marks this release "Yours" in the editions sheet.
+    out["album_release_id"] = rel
     for t in out["types"]:
         t["owned"] = t["key"] in owned
     # Owned but not on MusicBrainz at all: show it, and it's a gap to fill.

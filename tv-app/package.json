@@ -1,7 +1,7 @@
 {
   "name": "nasradio-tv",
   "version": "0.1.0",
-  "description": "NASRadio TV: the cast screen as a full-screen app on ELKO",
+  "description": "NASRadio TV: the cast screen as a full-screen app on a PC hooked to the TV",
   "main": "main.js",
   "private": true,
   "scripts": {

@@ -83,11 +83,22 @@ def create_app():
     from app.admin_settings import admin_api
     app.register_blueprint(admin_api)
 
+    # Audiobooks — books under /audiobooks become source_type='audiobook'
+    # songs; per-user progress. Rescan shortly after startup (unchanged files
+    # are skipped, so it's cheap).
+    from app.audiobooks import audiobooks_api, start_background_scan as _scan_books
+    app.register_blueprint(audiobooks_api)
+    _scan_books(delay=30)
+
+    # Wrapped — the year in listening (GET /api/wrapped/<year>).
+    from app.wrapped import wrapped_api
+    app.register_blueprint(wrapped_api)
+
     # Register device sync WebSocket handlers
     from app.device_sync import register_handlers as register_device_sync
     register_device_sync()
 
-    # Cast sessions to the NASRadio TV app (ELKO) over Socket.IO
+    # Cast sessions to the NASRadio TV app (the TV PC) over Socket.IO
     from app.cast_relay import register_handlers as register_cast_relay
     register_cast_relay()
 
@@ -97,7 +108,7 @@ def create_app():
     @app.route('/cast/tv.html')
     def serve_cast_tv():
         """The cast screen for the NASRadio TV app: receiver.html with Google's
-        CAF SDK swapped for caf_local.js, so the TV and ELKO share one page."""
+        CAF SDK swapped for caf_local.js, so the TV and the TV PC share one page."""
         from flask import Response
         with open(os.path.join(cast_dir, 'receiver.html'), encoding='utf-8') as f:
             html = f.read()

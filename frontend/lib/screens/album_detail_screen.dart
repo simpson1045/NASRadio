@@ -1,3 +1,4 @@
+import '../services/auth_http_client.dart';
 import 'package:flutter/material.dart';
 import 'dart:async';
 import 'dart:io';
@@ -42,7 +43,7 @@ class AlbumDetailScreen extends StatefulWidget {
   State<AlbumDetailScreen> createState() => _AlbumDetailScreenState();
 }
 
-class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
+class _AlbumDetailScreenState extends State<AlbumDetailScreen> with RequestScopeMixin {
   final ApiService _apiService = ApiService();
   final ScrollController _scrollController = ScrollController();
   Album? _album;
@@ -81,7 +82,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
   void initState() {
     super.initState();
     _albumId = widget.albumId;
-    _loadAlbum();
+    scoped(_loadAlbum);
 
     // Listen for player state changes to update highlighting: only when the
     // song or play state changes. This page stays mounted under other pages
@@ -139,7 +140,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
     if (_album!.artworkPath == null || _album!.artworkPath!.isEmpty) return;
     final url = _apiService.getArtworkUrl(
       _album!.id,
-      cacheBuster: _artworkCacheKey,
+      cacheBuster: _artworkCacheKey, fit: 100,
     );
     final color = await extractDominantColor(CachedNetworkImageProvider(url));
     if (!mounted || color == null) return;
@@ -240,12 +241,17 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
   // itself is named by the selected chip), else the album's own title.
   String get _displayTitle => (_groupTitle ?? _album?.title ?? '').trim();
 
-  // "1985", or "1985 · 2025 edition" when the edition on screen came out
-  // later than the album itself.
+  // "1985", or "1986 · Remastered 2014" when this copy's tags carry a
+  // reissue's year (Album.remasterYear, Dec 3, 2026), or "1985 · 2025
+  // edition" when the edition on screen came out later than the album.
   String get _yearLabel {
     final editionYear = (_album?.year ?? 0) > 0 ? _album!.year : null;
     final albumYear = _groupYear ?? editionYear;
     if (albumYear == null) return 'Unknown year';
+    final remaster = _album?.remasterYear;
+    if (remaster != null && remaster != albumYear) {
+      return '$albumYear · Remastered $remaster';
+    }
     if (editionYear != null && editionYear != albumYear) {
       return '$albumYear · $editionYear edition';
     }
@@ -305,7 +311,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
             CachedNetworkImageProvider(
               _apiService.getArtworkUrl(
                 requestedId,
-                cacheBuster: _artworkCacheKey,
+                cacheBuster: _artworkCacheKey, fit: 640,
               ),
             ),
             context,
@@ -1388,35 +1394,41 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
             ),
           ],
         ),
-        floatingActionButton: _buildJumpToCurrentFAB(),
+        // Desktop has it in the title bar instead (see _buildDesktopContent).
+        floatingActionButton:
+            _desktopLayout ? null : _buildJumpToCurrentFAB(),
       ),
     );
   }
 
-  Widget? _buildJumpToCurrentFAB() {
+  /// Index of the playing song in this album, or -1.
+  int _currentSongIndex() {
     final currentSong = widget.audioPlayerService.currentSong;
-    if (currentSong == null) return null;
+    if (currentSong == null) return -1;
+    return _songs.indexWhere((s) => s.id == currentSong.id);
+  }
 
-    // Check if current song is from this album
-    final currentSongIndex = _songs.indexWhere((s) => s.id == currentSong.id);
-    if (currentSongIndex == -1) return null;
+  void _jumpToCurrent() {
+    final currentSongIndex = _currentSongIndex();
+    if (currentSongIndex == -1 || !_scrollController.hasClients) return;
+    // Calculate approximate scroll position
+    // Header is ~350px, action buttons ~150px, each song row ~56px.
+    // Desktop's tracklist scrolls on its own, with nothing above it.
+    final headerHeight = _desktopLayout ? 0.0 : 350.0 + 150.0;
+    final songHeight = 56.0;
+    final targetOffset = headerHeight + (currentSongIndex * songHeight) - 100;
 
+    _scrollController.animateTo(
+      targetOffset.clamp(0.0, _scrollController.position.maxScrollExtent),
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeOut,
+    );
+  }
+
+  Widget? _buildJumpToCurrentFAB() {
+    if (_currentSongIndex() == -1) return null;
     return FloatingActionButton.small(
-      onPressed: () {
-        // Calculate approximate scroll position
-        // Header is ~350px, action buttons ~150px, each song row ~56px.
-        // Desktop's tracklist scrolls on its own, with nothing above it.
-        final headerHeight = _desktopLayout ? 0.0 : 350.0 + 150.0;
-        final songHeight = 56.0;
-        final targetOffset =
-            headerHeight + (currentSongIndex * songHeight) - 100;
-
-        _scrollController.animateTo(
-          targetOffset.clamp(0.0, _scrollController.position.maxScrollExtent),
-          duration: const Duration(milliseconds: 300),
-          curve: Curves.easeOut,
-        );
-      },
+      onPressed: _jumpToCurrent,
       backgroundColor: const Color(0xFF00d4ff),
       child: const Icon(Icons.my_location, color: Colors.black, size: 20),
     );
@@ -1462,7 +1474,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                   child: CachedNetworkImage(
                     imageUrl: _apiService.getArtworkUrl(
                       _album!.id,
-                      cacheBuster: _artworkCacheKey,
+                      cacheBuster: _artworkCacheKey, fit: 640,
                     ),
                     fit: BoxFit.cover,
                     placeholder: (context, url) =>
@@ -1611,6 +1623,8 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
           artist: _album!.artistName,
           album: _album!.title,
           audioPlayerService: widget.audioPlayerService,
+          // "This is mine" relinked it: the year/edition may have changed.
+          onReleaseChanged: () => _loadAlbum(),
         ),
       ],
     );
@@ -2090,6 +2104,7 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
                     MusicContextMenu(
                       itemType: 'song',
                       itemId: song.id,
+                      song: song,
                       itemName: song.title,
                       audioPlayerService: widget.audioPlayerService,
                       onFavoriteChanged: _loadAlbum,
@@ -2155,40 +2170,109 @@ class _AlbumDetailScreenState extends State<AlbumDetailScreen> {
             backgroundColor: Colors.transparent,
             elevation: 0,
             title: _buildBreadcrumb(),
+            // Jump-to-playing lives up here on desktop: as a floating button
+            // it sat on top of a track's length and menu (Dec 4, 2026).
+            actions: [
+              if (_currentSongIndex() != -1)
+                IconButton(
+                  tooltip: 'Jump to the playing song',
+                  icon: const Icon(Icons.my_location, color: Color(0xFF00d4ff)),
+                  onPressed: _jumpToCurrent,
+                ),
+              const SizedBox(width: 8),
+            ],
           ),
+          // One scroll bar per page (simpson1045, Dec 4, 2026). Tall window: the
+          // cover takes the height the info and buttons leave (max 340) and
+          // stays put; only the tracklist scrolls. Short window (Mint at 2x
+          // is ~630 pt tall; the info + buttons alone need ~500): both
+          // columns scroll together as one page. The first try kept a
+          // scrolling left column below 600 pt and showed two scroll bars.
           Expanded(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 420,
-                  child: SingleChildScrollView(
-                    // Let the cover's glow spill past the column edge.
-                    clipBehavior: Clip.none,
-                    padding: const EdgeInsets.fromLTRB(32, 8, 24, 24),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Center(child: _buildCover(340)),
-                        const SizedBox(height: 32),
-                        _buildInfoColumn(),
-                        _buildActions(padding: const EdgeInsets.only(top: 20)),
+            child: LayoutBuilder(builder: (context, box) {
+              if (box.maxHeight < 760) {
+                return CustomScrollView(
+                  controller: _scrollController,
+                  slivers: [
+                    SliverCrossAxisGroup(
+                      slivers: [
+                        SliverConstrainedCrossAxis(
+                          maxExtent: 420,
+                          sliver: SliverPadding(
+                            padding: const EdgeInsets.fromLTRB(32, 8, 24, 24),
+                            sliver: SliverToBoxAdapter(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Center(child: _buildCover(260)),
+                                  const SizedBox(height: 24),
+                                  _buildInfoColumn(),
+                                  _buildActions(
+                                      padding: const EdgeInsets.only(top: 20)),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        SliverCrossAxisExpanded(
+                          flex: 1,
+                          sliver: SliverPadding(
+                            padding: const EdgeInsets.only(top: 8, bottom: 20),
+                            sliver: _buildTrackListSliver(discList),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 420,
+                    // The glow may spill sideways and down, but not up:
+                    // unclipped, the cover slid over the title bar.
+                    child: ClipRect(
+                      clipper: const _TopEdgeClipper(),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(32, 8, 24, 24),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Flexible(
+                              child: Align(
+                                alignment: Alignment.topCenter,
+                                heightFactor: 1.0,
+                                child: LayoutBuilder(
+                                  builder: (context, c) => _buildCover(
+                                      [340.0, c.maxWidth, c.maxHeight]
+                                          .reduce((a, b) => a < b ? a : b)),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 32),
+                            _buildInfoColumn(),
+                            _buildActions(
+                                padding: const EdgeInsets.only(top: 20)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: CustomScrollView(
+                      controller: _scrollController,
+                      slivers: [
+                        const SliverToBoxAdapter(child: SizedBox(height: 8)),
+                        _buildTrackListSliver(discList),
+                        const SliverToBoxAdapter(child: SizedBox(height: 20)),
                       ],
                     ),
                   ),
-                ),
-                Expanded(
-                  child: CustomScrollView(
-                    controller: _scrollController,
-                    slivers: [
-                      const SliverToBoxAdapter(child: SizedBox(height: 8)),
-                      _buildTrackListSliver(discList),
-                      const SliverToBoxAdapter(child: SizedBox(height: 20)),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+                ],
+              );
+            }),
           ),
         ],
       ),
@@ -2533,4 +2617,17 @@ class _MetaChip extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Clips only the top edge: the desktop album column's cover glow may spill
+/// sideways and down, but scrolled content must not paint over the title bar.
+class _TopEdgeClipper extends CustomClipper<Rect> {
+  const _TopEdgeClipper();
+
+  @override
+  Rect getClip(Size size) =>
+      Rect.fromLTRB(-2000, 0, size.width + 2000, size.height + 2000);
+
+  @override
+  bool shouldReclip(_TopEdgeClipper oldClipper) => false;
 }

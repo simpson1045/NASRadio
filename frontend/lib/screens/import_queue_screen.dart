@@ -4895,6 +4895,7 @@ class _CueSplitScreenState extends State<_CueSplitScreen> {
         String? firstTitle;
 
         for (final disc in discs) {
+          if (!mounted) return; // closed: don't parse the remaining discs
           final cueFile = disc['cue_file'] as String?;
           if (cueFile == null) continue;
 
@@ -4933,6 +4934,7 @@ class _CueSplitScreenState extends State<_CueSplitScreen> {
           }
         }
 
+        if (!mounted) return;
         setState(() {
           _tracks = allTracks;
           _albumPerformer = firstPerformer;
@@ -5704,7 +5706,12 @@ class _FileBrowserDialogState extends State<_FileBrowserDialog> {
   void _selectAllAudio() {
     setState(() {
       for (final file in _files) {
-        if (file['is_directory'] != true && _isAudioFile(file['extension'])) {
+        // The whole-album image beside its split tracks (cue_image, from
+        // /imports/folder-contents) is never pre-selected: the tracks are
+        // the album, the image would import as one long extra track.
+        if (file['is_directory'] != true &&
+            _isAudioFile(file['extension']) &&
+            file['cue_image'] != true) {
           if (_activeFormatFilter == null ||
               file['extension'].toString().toUpperCase().replaceAll('.', '') ==
                   _activeFormatFilter) {
@@ -6107,6 +6114,11 @@ class _FileBrowserDialogState extends State<_FileBrowserDialog> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  if (file['note'] != null)
+                    Text(
+                      '${file['note']}',
+                      style: const TextStyle(color: Colors.orangeAccent, fontSize: 11),
+                    ),
                   Text(
                     file['name'] ?? '',
                     style: const TextStyle(color: Colors.white, fontSize: 13),

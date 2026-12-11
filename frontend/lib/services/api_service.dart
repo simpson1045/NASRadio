@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:async';
 import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'dart:io' show Platform, File;
+import 'dart:ui' show PlatformDispatcher;
 import 'package:http/http.dart' as http;
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -190,8 +191,8 @@ class ApiService {
     }
     _lastMediaTokenFetch = now;
     try {
-      final resp =
-          await appHttpClient.get(Uri.parse('$baseUrl/auth/media-token'));
+      final resp = await withDeadline(const Duration(seconds: 15),
+          () => appHttpClient.get(Uri.parse('$baseUrl/auth/media-token')));
       if (resp.statusCode == 200) {
         final t = json.decode(resp.body)['media_token'] as String?;
         if (t != null && t.isNotEmpty) {
@@ -279,9 +280,8 @@ class ApiService {
 
     for (final host in candidates) {
       try {
-        final response = await appHttpClient
-            .get(Uri.parse('$host/api/ping'))
-            .timeout(const Duration(seconds: 3));
+        final response = await withDeadline(const Duration(seconds: 3),
+            () => appHttpClient.get(Uri.parse('$host/api/ping')));
         if (response.statusCode == 200) {
           _lanMissStreak = 0;
           if (!_isOnLan || baseHost != host) {
@@ -339,12 +339,18 @@ class ApiService {
   // "Server unreachable" banner over a momentarily slow response.
   // The backend sidecar probes have their own short timeouts to
   // keep the overall response well under this ceiling.
-  Future<bool> checkServerHealth() async {
+  // Callers that ask while a check is running share its answer (the app
+  // shell, the TV shell and the player's server-wait can overlap).
+  static Future<bool>? _healthInFlight;
+
+  Future<bool> checkServerHealth() => _healthInFlight ??=
+      _checkServerHealth().whenComplete(() => _healthInFlight = null);
+
+  Future<bool> _checkServerHealth() async {
     await detectNetwork();
     try {
-      final response = await appHttpClient
-          .get(Uri.parse('$baseUrl/health'))
-          .timeout(const Duration(seconds: 8));
+      final response = await withDeadline(const Duration(seconds: 8),
+          () => appHttpClient.get(Uri.parse('$baseUrl/health')));
       return response.statusCode == 200;
     } catch (_) {
       return false;
@@ -510,6 +516,20 @@ class ApiService {
     throw Exception('Failed to load editions');
   }
 
+  /// "This is mine": relink an album to the MusicBrainz release you have
+  /// (sets its year / original year like an import). Throws with the
+  /// server's message on failure.
+  Future<Map<String, dynamic>> setAlbumRelease(int albumId, String releaseId) async {
+    final response = await _post(
+      '$baseUrl/albums/$albumId/release',
+      headers: {'Content-Type': 'application/json'},
+      body: json.encode({'release_id': releaseId}),
+    );
+    final body = json.decode(response.body) as Map<String, dynamic>;
+    if (response.statusCode == 200 && body['success'] == true) return body;
+    throw Exception(body['error'] ?? 'Relink failed');
+  }
+
   // Atmos / 5.1 you own that MusicBrainz doesn't list in that format.
   // scan: start a background scan on the server (the answer is instant).
   Future<Map<String, dynamic>> getEditionsGaps({bool scan = false}) async {
@@ -666,15 +686,41 @@ class ApiService {
   Future<void> prefetchSong(int songId, {String quality = 'high'}) async {
     if (quality == 'lossless') return;
     try {
-      await appHttpClient.post(Uri.parse('$baseUrl/prefetch/$songId?quality=$quality'));
+      await withDeadline(const Duration(seconds: 10),
+          () => appHttpClient.post(Uri.parse('$baseUrl/prefetch/$songId?quality=$quality')));
     } catch (_) {
       // Fire-and-forget — don't care if it fails
     }
   }
 
-  // Get artwork URL for an album (full resolution for detail/fullscreen views)
-  String getArtworkUrl(int albumId, {Object? cacheBuster}) {
-    return _withMediaToken('$baseUrl/artwork/$albumId', cacheBuster: cacheBuster);
+  /// Album cover URL. [fit] = how big it's shown, in logical pixels: the
+  /// server sends the smallest copy that's still sharp at this screen's
+  /// density (300 / 600 / 1200 / 2000 px). [px] asks in physical pixels
+  /// (media session, a zoomed mosaic). Neither = the full original, for the
+  /// zoom viewer and the 4K TV (Dec 2026: covers are going to 3000-4000 px
+  /// official digital art, ~64 MB decoded each on a phone).
+  String getArtworkUrl(int albumId, {Object? cacheBuster, double? fit, int? px}) {
+    final size = artworkSizeParam(fit: fit, px: px);
+    final base = '$baseUrl/artwork/$albumId';
+    return _withMediaToken(size == null ? base : '$base?size=$size',
+        cacheBuster: cacheBuster);
+  }
+
+  /// The server's size bucket for a cover shown [fit] logical px wide (or
+  /// [px] physical px); null = the original.
+  static String? artworkSizeParam({double? fit, int? px}) {
+    double? need = px?.toDouble();
+    if (need == null && fit != null && fit.isFinite && fit > 0) {
+      final views = PlatformDispatcher.instance.views;
+      final dpr = views.isEmpty ? 2.0 : views.first.devicePixelRatio;
+      need = fit * dpr;
+    }
+    if (need == null) return null;
+    if (need <= 300) return 'thumb';
+    if (need <= 600) return '600';
+    if (need <= 1200) return '1200';
+    if (need <= 2000) return '2000';
+    return null;
   }
 
   // Get thumbnail artwork URL (300px, for lists and grids)
@@ -1255,13 +1301,31 @@ class ApiService {
   }
 
   // Analytics endpoints
+  //
+  // One report per song per 90 s: a cast's track change can reach the app
+  // twice (the app's own LOAD and the TV's self-advance notice, Dec 3, 2026),
+  // and a doubled completion would also double songs.play_count.
+  static int? _lastPlayId;
+  static DateTime? _lastPlayAt;
+  static int? _lastCompleteId;
+  static DateTime? _lastCompleteAt;
+  static bool _dupe(int? lastId, DateTime? lastAt, int id) =>
+      lastId == id &&
+      lastAt != null &&
+      DateTime.now().difference(lastAt) < const Duration(seconds: 90);
+
   Future<Map<String, dynamic>> trackPlay(int songId) async {
     if (songId < 0) return {'success': true}; // Virtual podcast song, skip tracking
-    final response = await appHttpClient.post(
-      Uri.parse('$baseUrl/track-play'),
-      headers: {'Content-Type': 'application/json'},
-      body: json.encode({'song_id': songId}),
-    );
+    if (_dupe(_lastPlayId, _lastPlayAt, songId)) return {'success': true};
+    _lastPlayId = songId;
+    _lastPlayAt = DateTime.now();
+    final response = await withDeadline(
+        const Duration(seconds: 20),
+        () => appHttpClient.post(
+              Uri.parse('$baseUrl/track-play'),
+              headers: {'Content-Type': 'application/json'},
+              body: json.encode({'song_id': songId}),
+            ));
 
     if (response.statusCode == 200) {
       return json.decode(response.body);
@@ -1275,14 +1339,19 @@ class ApiService {
     int completionPercentage,
   ) async {
     if (songId < 0) return {'success': true}; // Virtual podcast song, skip tracking
-    final response = await appHttpClient.post(
-      Uri.parse('$baseUrl/track-complete'),
-      headers: {'Content-Type': 'application/json'},
-      body: json.encode({
-        'song_id': songId,
-        'completion_percentage': completionPercentage,
-      }),
-    );
+    if (_dupe(_lastCompleteId, _lastCompleteAt, songId)) return {'success': true};
+    _lastCompleteId = songId;
+    _lastCompleteAt = DateTime.now();
+    final response = await withDeadline(
+        const Duration(seconds: 20),
+        () => appHttpClient.post(
+              Uri.parse('$baseUrl/track-complete'),
+              headers: {'Content-Type': 'application/json'},
+              body: json.encode({
+                'song_id': songId,
+                'completion_percentage': completionPercentage,
+              }),
+            ));
 
     if (response.statusCode == 200) {
       return json.decode(response.body);
@@ -1704,14 +1773,18 @@ class ApiService {
     throw Exception('Failed to add episode to playlist: ${response.body}');
   }
 
+  /// Removes ONE entry. Pass [position] (the playlist row's position) so a
+  /// song listed twice loses only the copy you picked; without it the
+  /// backend removes the last copy.
   Future<Map<String, dynamic>> removeSongFromPlaylist(
     int playlistId,
-    int songId,
-  ) async {
+    int songId, {
+    int? position,
+  }) async {
     final response = await appHttpClient.post(
       Uri.parse('$baseUrl/playlist/$playlistId/remove'),
       headers: {'Content-Type': 'application/json'},
-      body: json.encode({'song_id': songId}),
+      body: json.encode({'song_id': songId, if (position != null) 'position': position}),
     );
 
     if (response.statusCode == 200) {
@@ -2006,9 +2079,11 @@ class ApiService {
   // ========================
 
   Future<Map<String, dynamic>> getPlaybackState(String deviceId) async {
-    final response = await appHttpClient.get(
-      Uri.parse('$baseUrl/playback-state/$deviceId'),
-    );
+    final response = await withDeadline(
+        const Duration(seconds: 20),
+        () => appHttpClient.get(
+              Uri.parse('$baseUrl/playback-state/$deviceId'),
+            ));
 
     if (response.statusCode == 200) {
       return json.decode(response.body);
@@ -2017,20 +2092,42 @@ class ApiService {
     }
   }
 
+  // One save in flight per device; a save asked for meanwhile replaces any
+  // waiting one and goes out when the current finishes (newest state wins).
+  // Saves fire on every play/pause/skip/seek and focus change: with the
+  // server frozen (Dec 3, 2026) each one used to open another connection
+  // that hung for up to 15 minutes.
+  static final Set<String> _savingState = {};
+  static final Map<String, Map<String, dynamic>> _waitingState = {};
+
   Future<Map<String, dynamic>> savePlaybackState(
     String deviceId,
     Map<String, dynamic> state,
   ) async {
-    final response = await appHttpClient.put(
-      Uri.parse('$baseUrl/playback-state/$deviceId'),
-      headers: {'Content-Type': 'application/json'},
-      body: json.encode(state),
-    );
-
-    if (response.statusCode == 200) {
-      return json.decode(response.body);
-    } else {
-      throw Exception('Failed to save playback state');
+    if (_savingState.contains(deviceId)) {
+      _waitingState[deviceId] = state;
+      return {'success': true, 'queued': true};
+    }
+    _savingState.add(deviceId);
+    try {
+      var body = state;
+      while (true) {
+        final response = await withDeadline(
+            const Duration(seconds: 15),
+            () => appHttpClient.put(
+                  Uri.parse('$baseUrl/playback-state/$deviceId'),
+                  headers: {'Content-Type': 'application/json'},
+                  body: json.encode(body),
+                ));
+        if (response.statusCode != 200) {
+          throw Exception('Failed to save playback state');
+        }
+        final next = _waitingState.remove(deviceId);
+        if (next == null) return json.decode(response.body);
+        body = next;
+      }
+    } finally {
+      _savingState.remove(deviceId);
     }
   }
 
@@ -2247,9 +2344,14 @@ class ApiService {
     final pathParam = (folderPath != null && folderPath.isNotEmpty)
         ? '&path=${Uri.encodeComponent(folderPath)}'
         : '';
-    final response = await appHttpClient
-        .get(Uri.parse('$baseUrl/musicbrainz/rg-releases?rgid=$rgMbid$pathParam'))
-        .timeout(const Duration(seconds: 45));
+    // 90 s: a cold folder's cover-scan read (barcode + OCR, Dec 3, 2026)
+    // takes ~25-30 s on top of the MusicBrainz fetch; at 45 s a slow one
+    // would show as an empty release list.
+    final response = await withDeadline(
+        const Duration(seconds: 95),
+        () => appHttpClient
+            .get(Uri.parse('$baseUrl/musicbrainz/rg-releases?rgid=$rgMbid$pathParam'))
+            .timeout(const Duration(seconds: 90)));
     if (response.statusCode == 200) {
       final body = json.decode(response.body) as Map<String, dynamic>;
       if (body['success'] == true) return body;
@@ -2514,10 +2616,12 @@ class ApiService {
         : const Duration(seconds: 45);
     final http.Response response;
     try {
-      response = await appHttpClient
-          .get(Uri.parse(
-              '$baseUrl/prowlarr/search?query=${Uri.encodeComponent(query)}$extraParam'))
-          .timeout(limit);
+      response = await withDeadline(
+          limit + const Duration(seconds: 5),
+          () => appHttpClient
+              .get(Uri.parse(
+                  '$baseUrl/prowlarr/search?query=${Uri.encodeComponent(query)}$extraParam'))
+              .timeout(limit));
     } on TimeoutException {
       throw Exception(
           'Prowlarr took longer than ${limit.inSeconds}s to answer. Try the search again.');
@@ -3728,6 +3832,74 @@ class ApiService {
   /// Fetch chapters for a podcast episode by RssEpisode.id. Backend resolves
   /// to the songs row internally. Use this from the podcast playback path
   /// where the current Song is a virtual one with a negative song.id.
+  // ── Audiobooks (Nov 24, 2026) ─────────────────────────────────────────
+  // Books are songs with source_type 'audiobook'; the list adds a 'book'
+  // block (author, narrator, series, ...) and THIS user's position.
+
+  /// {books: [...], continue: [song ids, most recent first], scan: {...}}
+  Future<Map<String, dynamic>> getAudiobooks() async {
+    final response = await appHttpClient
+        .get(Uri.parse('$baseUrl/audiobooks'))
+        .timeout(const Duration(seconds: 20));
+    if (response.statusCode != 200) {
+      throw Exception('Failed to load audiobooks: ${response.statusCode}');
+    }
+    return json.decode(response.body) as Map<String, dynamic>;
+  }
+
+  /// {book: {...}, chapters: [...]}
+  /// NASRadio Wrapped: the year in listening (backend/app/wrapped.py).
+  Future<Map<String, dynamic>> getWrapped(int year) async {
+    final response = await appHttpClient
+        .get(Uri.parse('$baseUrl/wrapped/$year'))
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode != 200) {
+      throw Exception('Failed to load Wrapped: ${response.statusCode}');
+    }
+    return json.decode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> getAudiobook(int songId) async {
+    final response = await appHttpClient
+        .get(Uri.parse('$baseUrl/audiobooks/$songId'))
+        .timeout(const Duration(seconds: 20));
+    if (response.statusCode != 200) {
+      throw Exception('Failed to load audiobook: ${response.statusCode}');
+    }
+    return json.decode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<void> saveAudiobookProgress(int songId, int positionSeconds,
+      {bool? finished}) async {
+    final response = await appHttpClient
+        .post(
+          Uri.parse('$baseUrl/audiobooks/$songId/progress'),
+          headers: {'Content-Type': 'application/json'},
+          body: json.encode({
+            'position': positionSeconds,
+            if (finished != null) 'finished': finished,
+          }),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw Exception('Progress save failed: ${response.statusCode}');
+    }
+  }
+
+  /// Start the book over (also drops it from Continue listening).
+  Future<void> resetAudiobookProgress(int songId) async {
+    await appHttpClient
+        .delete(Uri.parse('$baseUrl/audiobooks/$songId/progress'))
+        .timeout(const Duration(seconds: 10));
+  }
+
+  /// Admin: look for new books under /audiobooks.
+  Future<void> scanAudiobooks() async {
+    await appHttpClient
+        .post(Uri.parse('$baseUrl/audiobooks/scan'))
+        .timeout(const Duration(seconds: 10));
+  }
+
   Future<List<Map<String, dynamic>>> getEpisodeChapters(int episodeId) async {
     try {
       final response = await appHttpClient.get(
@@ -3822,11 +3994,13 @@ class ApiService {
   Future<void> updateEpisodeProgress(int episodeId, int position, {bool? isCompleted}) async {
     final body = <String, dynamic>{'position': position};
     if (isCompleted != null) body['is_completed'] = isCompleted;
-    await appHttpClient.put(
-      Uri.parse('$baseUrl/rss/episodes/$episodeId/progress'),
-      headers: {'Content-Type': 'application/json'},
-      body: json.encode(body),
-    );
+    await withDeadline(
+        const Duration(seconds: 15),
+        () => appHttpClient.put(
+              Uri.parse('$baseUrl/rss/episodes/$episodeId/progress'),
+              headers: {'Content-Type': 'application/json'},
+              body: json.encode(body),
+            ));
   }
 
   Future<void> downloadEpisode(int episodeId) async {

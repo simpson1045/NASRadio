@@ -22,6 +22,10 @@ import 'audio_player_service.dart';
 /// * Rolling cache: the next hour of the queue is pre-loaded, and songs you
 ///   played are KEPT (oldest dropped first past [cacheCapBytes], ~3-4 hours)
 ///   so you can go back and replay something with no signal.
+/// * Book cache: the audiobook you're in, the one you were last in, and the
+///   next book in each one's series download in the background (original
+///   file, Wi-Fi only, resumable), in their own [bookCapBytes] budget, so a
+///   4-hour drive with no signal still has your book (Nov 24, 2026).
 /// * The player asks [localFileFor] before streaming; a local copy wins.
 ///
 /// Downloads use [downloadFormat] (Opus 160 by default: ~4.8 MB a song, half
@@ -44,6 +48,8 @@ class OfflineService extends ChangeNotifier {
   int capGb = 20;
 
   static const cacheCapBytes = 600 * 1024 * 1024;
+  static const bookCapBytes = 3 * 1024 * 1024 * 1024;
+  static const _bookRate = 5 * 1024 * 1024; // ~3 min for a 15-hour book
   static const _cacheQuality = 'high';
   static const _lookAhead = Duration(minutes: 60);
   static const _maxParallel = 2;
@@ -64,7 +70,12 @@ class OfflineService extends ChangeNotifier {
 
   final Map<int, _OfflineFile> _downloads = {};
   final Map<int, _OfflineFile> _cache = {};
+  final Map<int, _OfflineFile> _books = {};
   final Map<String, OfflineCollection> _collections = {};
+  Set<int> _wantedBooks = {};
+  int? _lastBookId;
+  bool _bookRefreshRunning = false;
+  Timer? _bookRetryTimer;
 
   final List<_Job> _jobs = [];
   // Downloads held back by the storage cap. Kept apart so a full cap never
@@ -73,6 +84,7 @@ class OfflineService extends ChangeNotifier {
   final Set<String> _queued = {};
   int _running = 0;
   int _runningCache = 0; // pre-loads run one at a time
+  int _runningBook = 0; // one book download at a time
   bool _waiting = false; // no usable network / server busy: retry timer set
   Set<int> _protected = {}; // upcoming songs the cache must not evict
   String _lastPreloadKey = '';
@@ -85,6 +97,9 @@ class OfflineService extends ChangeNotifier {
 
   int get downloadBytes => _downloads.values.fold(0, (a, f) => a + f.bytes);
   int get cacheBytes => _cache.values.fold(0, (a, f) => a + f.bytes);
+  int get bookBytes => _books.values.fold(0, (a, f) => a + f.bytes);
+  int get offlineBookCount => _books.length;
+  bool hasOfflineBook(int songId) => _books.containsKey(songId);
   int get downloadedSongCount => _downloads.length;
   List<OfflineCollection> get collections => _collections.values.toList();
 
@@ -102,6 +117,7 @@ class OfflineService extends ChangeNotifier {
       _root = Directory('${support.path}/offline');
       await Directory('${_root!.path}/downloads').create(recursive: true);
       await Directory('${_root!.path}/cache').create(recursive: true);
+      await Directory('${_root!.path}/books').create(recursive: true);
       await _load();
       _ready = true;
       _player = player;
@@ -110,7 +126,8 @@ class OfflineService extends ChangeNotifier {
       AppLogger.instance.info(
           '⬇️ [offline] ready: ${_downloads.length} downloaded songs '
           '(${_mb(downloadBytes)}), cache ${_cache.length} (${_mb(cacheBytes)}), '
-          '${_collections.length} collections');
+          '${_collections.length} collections, books ${_books.length} '
+          '(${_mb(bookBytes)})');
       notifyListeners();
       unawaited(sync());
       _onPlayerChanged();
@@ -128,6 +145,17 @@ class OfflineService extends ChangeNotifier {
       final path = _pathOf('downloads', d);
       if (File(path).existsSync()) return path;
       _downloads.remove(song.id);
+      _scheduleSave();
+    }
+    final b = _books[song.id];
+    if (b != null) {
+      final path = _pathOf('books', b);
+      if (File(path).existsSync()) {
+        b.used = DateTime.now().millisecondsSinceEpoch;
+        _scheduleSave();
+        return path;
+      }
+      _books.remove(song.id);
       _scheduleSave();
     }
     final c = _cache[song.id];
@@ -149,7 +177,14 @@ class OfflineService extends ChangeNotifier {
   /// the queue or the position in it changed.
   void _onPlayerChanged() {
     final p = _player;
-    if (!_ready || p == null || !preloadEnabled) return;
+    if (!_ready || p == null) return;
+    final cur = p.currentSong;
+    final bookId = (cur != null && cur.isAudiobook && !p.isControlling) ? cur.id : null;
+    if (bookId != null && bookId != _lastBookId) {
+      _lastBookId = bookId;
+      unawaited(refreshBooks());
+    }
+    if (!preloadEnabled) return;
     final q = p.queue;
     final i = p.currentIndex;
     if (q.isEmpty || i < 0 || i >= q.length) return;
@@ -164,6 +199,10 @@ class OfflineService extends ChangeNotifier {
     for (var k = i; k < q.length && ahead < _lookAhead; k++) {
       final s = q[k];
       if (s.isStation) continue;
+      // Audiobooks stream; the rolling cache is song-sized. As the playing
+      // song a 15-hour book would be fetched whole "for replays" (and
+      // converted on the NAS first), far past the ~600 MB cache cap.
+      if (s.isAudiobook) break;
       if (s.isPodcast && k != i) break; // just the episode you're in
       upcoming.add(s.id);
       ahead += Duration(seconds: s.duration > 0 ? s.duration : 240);
@@ -345,9 +384,108 @@ class OfflineService extends ChangeNotifier {
       if (!await _refresh(c)) allOk = false;
     }
     if (allOk) await _deleteUnreferenced();
+    await refreshBooks();
     _scheduleSave();
     _pump();
     notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- books
+  /// Decide which audiobooks to keep on the phone and queue the missing
+  /// ones: the book playing, the one you were last in, and the next book
+  /// in each one's series. Needs the server (the list); offline it keeps
+  /// what it has.
+  Future<void> refreshBooks() async {
+    if (!_ready || _bookRefreshRunning) return;
+    _bookRefreshRunning = true;
+    try {
+      final Map<String, dynamic> data;
+      try {
+        data = await _api.getAudiobooks();
+      } catch (_) {
+        return; // no server: keep what we have
+      }
+      final books = [
+        for (final b in (data['books'] as List? ?? const []))
+          if (b is Map) Map<String, dynamic>.from(b)
+      ];
+      final byId = {for (final b in books) (b['id'] as num).toInt(): b};
+      final want = <int>[];
+      void add(int? id) {
+        if (id != null && byId.containsKey(id) && !want.contains(id)) want.add(id);
+      }
+
+      final cur = _player?.currentSong;
+      if (cur != null && cur.isAudiobook && !(_player?.isControlling ?? false)) {
+        add(cur.id);
+      }
+      final cont = (data['continue'] as List? ?? const []);
+      if (cont.isNotEmpty) add((cont.first as num).toInt());
+      for (final id in List<int>.from(want)) {
+        add(_nextInSeries(byId[id]!, books));
+      }
+      _wantedBooks = want.toSet();
+
+      for (final id in want) {
+        if (_books.containsKey(id)) continue;
+        _enqueue(_Job(Song.fromJson(byId[id]!), forCache: false, book: true));
+      }
+      // Drop book jobs no longer wanted (you moved on before it finished).
+      _jobs.removeWhere((j) {
+        final stale = j.book && !_wantedBooks.contains(j.song.id);
+        if (stale) _queued.remove(j.key);
+        return stale;
+      });
+      await _trimBooks();
+      AppLogger.instance.info('📚 [offline] books wanted ${want.toList()}, '
+          'on the phone ${_books.keys.toList()} (${_mb(bookBytes)})');
+      _scheduleSave();
+      _pump();
+    } finally {
+      _bookRefreshRunning = false;
+    }
+  }
+
+  void _retryBooksIn(Duration d) {
+    if (_bookRetryTimer?.isActive ?? false) return;
+    _bookRetryTimer = Timer(d, () => unawaited(refreshBooks()));
+  }
+
+  static int? _nextInSeries(Map<String, dynamic> b, List<Map<String, dynamic>> all) {
+    final book = (b['book'] as Map?) ?? const {};
+    final series = book['series'];
+    final idx = (book['series_index'] as num?)?.toDouble();
+    if (series == null || idx == null || book['is_companion'] == true) return null;
+    Map<String, dynamic>? best;
+    double? bestIdx;
+    for (final o in all) {
+      final ob = (o['book'] as Map?) ?? const {};
+      final oi = (ob['series_index'] as num?)?.toDouble();
+      if (ob['series'] != series || ob['author'] != book['author'] ||
+          ob['is_companion'] == true || oi == null || oi <= idx) {
+        continue;
+      }
+      if (bestIdx == null || oi < bestIdx) {
+        best = o;
+        bestIdx = oi;
+      }
+    }
+    return best == null ? null : (best['id'] as num).toInt();
+  }
+
+  /// Past the book budget, drop books you no longer want, oldest first.
+  Future<void> _trimBooks() async {
+    final byAge = _books.entries.toList()
+      ..sort((a, b) => a.value.used.compareTo(b.value.used));
+    var total = bookBytes;
+    for (final e in byAge) {
+      if (total <= bookCapBytes) break;
+      if (_wantedBooks.contains(e.key)) continue;
+      _books.remove(e.key);
+      total -= e.value.bytes;
+      await _deleteFile(_pathOf('books', e.value));
+      AppLogger.instance.info('📚 [offline] dropped book ${e.key} (over the book budget)');
+    }
   }
 
   Future<bool> _refresh(OfflineCollection c) async {
@@ -469,14 +607,18 @@ class OfflineService extends ChangeNotifier {
     while (!_waiting && _running < _maxParallel) {
       // At most one pre-load at a time; your own downloads can use the
       // other slot.
-      final i = _jobs.indexWhere((j) => !j.forCache || _runningCache == 0);
+      final i = _jobs.indexWhere((j) => j.book
+          ? _runningBook == 0
+          : (!j.forCache || _runningCache == 0));
       if (i < 0) break;
       final j = _jobs.removeAt(i);
       _running++;
       if (j.forCache) _runningCache++;
+      if (j.book) _runningBook++;
       _run(j).whenComplete(() {
         _running--;
         if (j.forCache) _runningCache--;
+        if (j.book) _runningBook--;
         _pump();
       });
     }
@@ -513,6 +655,7 @@ class OfflineService extends ChangeNotifier {
   }
 
   Future<void> _fetch(_Job j) async {
+    if (j.book) return _fetchBook(j);
     final s = j.song;
     if (_downloads.containsKey(s.id)) return;
     if (j.forCache && _cache.containsKey(s.id)) return;
@@ -583,6 +726,51 @@ class OfflineService extends ChangeNotifier {
     _scheduleSave();
   }
 
+  /// One audiobook: the original file (the server streams .m4b/.mp3 as-is),
+  /// Wi-Fi only, resumable: an interrupted download keeps its .part and the
+  /// next try asks for the rest (HTTP Range).
+  Future<void> _fetchBook(_Job j) async {
+    final s = j.song;
+    if (_books.containsKey(s.id) || !_wantedBooks.contains(s.id)) return;
+    // Books never throw _Wait: that pauses EVERY job for a minute, and on
+    // the road (no Wi-Fi) the book would starve the song pre-load that
+    // keeps dead zones playing. They step aside and retry on their own.
+    final r = await Connectivity().checkConnectivity();
+    if (!r.contains(ConnectivityResult.wifi) &&
+        !r.contains(ConnectivityResult.ethernet)) {
+      _retryBooksIn(const Duration(minutes: 10));
+      return;
+    }
+    final url = _api.getStreamUrl(s.id, quality: 'lossless');
+    final name = '${s.id}.${_extOf(s.filePath)}';
+    final file = File('${_root!.path}/books/$name');
+    final part = File('${file.path}.part');
+    final had = await part.exists() ? await part.length() : 0;
+    AppLogger.instance.info('📚 [offline] downloading "${s.title}"'
+        '${had > 0 ? ' (resuming at ${_mb(had)})' : ''}');
+    List<int> got;
+    try {
+      got = await _downloadOffThread(url, part.path, _bookRate, resume: true);
+    } catch (e) {
+      got = [0, 0, 0];
+    }
+    final bytes = got[1];
+    final expected = got[2];
+    if (got[0] != 200 || bytes == 0 || (expected > 0 && bytes != expected)) {
+      // Keep the .part: the next try resumes where this one stopped.
+      AppLogger.instance.info('📚 [offline] "${s.title}" interrupted at '
+          '${_mb(await part.exists() ? await part.length() : 0)}, retrying in 2 min');
+      _retryBooksIn(const Duration(minutes: 2));
+      return;
+    }
+    await part.rename(file.path);
+    _books[s.id] = _OfflineFile(name, bytes, 'original', _now(), s.toJson());
+    AppLogger.instance.info('📚 [offline] "${s.title}" is on the phone (${_mb(bytes)})');
+    await _trimBooks();
+    _scheduleSave();
+    _player?.offlineBookReady(s.id);
+  }
+
   /// Drop the least recently used cached songs past the cap, never the
   /// current song or the hour ahead.
   Future<void> _trimCache() async {
@@ -623,6 +811,7 @@ class OfflineService extends ChangeNotifier {
           };
       _downloads.addAll(files(d['downloads']));
       _cache.addAll(files(d['cache']));
+      _books.addAll(files(d['books']));
       for (final e in ((d['collections'] as Map?) ?? {}).entries) {
         _collections['${e.key}'] =
             OfflineCollection.fromJson(Map<String, dynamic>.from(e.value));
@@ -646,6 +835,7 @@ class OfflineService extends ChangeNotifier {
       'v': 1,
       'downloads': {for (final e in _downloads.entries) '${e.key}': e.value.toJson()},
       'cache': {for (final e in _cache.entries) '${e.key}': e.value.toJson()},
+      'books': {for (final e in _books.entries) '${e.key}': e.value.toJson()},
       'collections': {for (final e in _collections.entries) e.key: e.value.toJson()},
       'lists': _lists,
     };
@@ -745,10 +935,11 @@ class _OfflineFile {
 }
 
 class _Job {
-  _Job(this.song, {required this.forCache});
+  _Job(this.song, {required this.forCache, this.book = false});
   final Song song;
   final bool forCache;
-  String get key => '${forCache ? 'c' : 'd'}:${song.id}';
+  final bool book; // an audiobook for the book cache
+  String get key => '${book ? 'b' : forCache ? 'c' : 'd'}:${song.id}';
 }
 
 class _Full implements Exception {}
@@ -757,20 +948,36 @@ class _Full implements Exception {}
 /// touch the UI thread (Nov 9: full-speed downloads on the main isolate left
 /// Now Playing's buttons unresponsive). Top-level on purpose: the closure
 /// Isolate.run sends may only capture these three plain values.
-Future<List<int>> _downloadOffThread(String url, String path, int maxBytesPerSec) =>
-    Isolate.run(() => _downloadInIsolate(url, path, maxBytesPerSec));
+Future<List<int>> _downloadOffThread(String url, String path, int maxBytesPerSec,
+        {bool resume = false}) =>
+    Isolate.run(() => _downloadInIsolate(url, path, maxBytesPerSec, resume));
 
 /// [status, bytes written, Content-Length (0 if unknown)]. Paced to
 /// [maxBytesPerSec]; a 60 s stall (signal gone) throws.
-Future<List<int>> _downloadInIsolate(String url, String path, int maxBytesPerSec) async {
+/// With [resume], an existing file at [path] is continued (Range request);
+/// the returned byte count and length are then for the WHOLE file.
+Future<List<int>> _downloadInIsolate(
+    String url, String path, int maxBytesPerSec, bool resume) async {
   final client = http.Client();
   IOSink? sink;
   try {
-    final resp = await client
-        .send(http.Request('GET', Uri.parse(url)))
-        .timeout(const Duration(seconds: 30));
-    if (resp.statusCode != 200) return [resp.statusCode, 0, 0];
-    sink = File(path).openWrite();
+    final f = File(path);
+    var have = resume && f.existsSync() ? f.lengthSync() : 0;
+    final req = http.Request('GET', Uri.parse(url));
+    if (have > 0) req.headers['Range'] = 'bytes=$have-';
+    final resp = await client.send(req).timeout(const Duration(seconds: 30));
+    var total = 0;
+    if (resp.statusCode == 206 && have > 0) {
+      sink = f.openWrite(mode: FileMode.append);
+      final m = RegExp(r'/(\d+)$').firstMatch(resp.headers['content-range'] ?? '');
+      total = m != null ? int.parse(m.group(1)!) : 0;
+    } else if (resp.statusCode == 200) {
+      have = 0; // the server sent the whole file: start over
+      sink = f.openWrite();
+      total = resp.contentLength ?? 0;
+    } else {
+      return [resp.statusCode, 0, 0];
+    }
     final clock = Stopwatch()..start();
     var bytes = 0;
     await for (final chunk in resp.stream.timeout(const Duration(seconds: 60))) {
@@ -784,7 +991,7 @@ Future<List<int>> _downloadInIsolate(String url, String path, int maxBytesPerSec
     await sink.flush();
     await sink.close();
     sink = null;
-    return [200, bytes, resp.contentLength ?? 0];
+    return [200, have + bytes, total];
   } finally {
     try {
       await sink?.close();

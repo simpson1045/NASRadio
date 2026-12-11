@@ -1,3 +1,4 @@
+import '../services/auth_http_client.dart';
 import 'package:flutter/material.dart';
 import 'dart:async';
 import 'dart:io' show Platform;
@@ -37,7 +38,7 @@ class PlaylistDetailScreen extends StatefulWidget {
   State<PlaylistDetailScreen> createState() => _PlaylistDetailScreenState();
 }
 
-class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
+class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> with RequestScopeMixin {
   final ApiService _apiService = ApiService();
   Playlist? _playlist;
   List<Map<String, dynamic>> _allItems =
@@ -104,7 +105,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   @override
   void initState() {
     super.initState();
-    _loadPlaylist();
+    scoped(_loadPlaylist);
     widget.audioPlayerService.addListener(_onMainPlayerChanged);
   }
 
@@ -248,7 +249,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       return ClipRRect(
         borderRadius: BorderRadius.circular(8),
         child: CachedNetworkImage(
-          imageUrl: _apiService.getArtworkUrl(albumIds.first),
+          imageUrl: _apiService.getArtworkUrl(albumIds.first, fit: 200),
           width: 200,
           height: 200,
           fit: BoxFit.cover,
@@ -277,7 +278,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
           physics: const NeverScrollableScrollPhysics(),
           children: albumIds.take(4).map((albumId) {
             return CachedNetworkImage(
-              imageUrl: _apiService.getArtworkUrl(albumId),
+              imageUrl: _apiService.getArtworkUrl(albumId, fit: 200),
               fit: BoxFit.cover,
               placeholder: (context, url) =>
                   Container(color: const Color(0xFF1a2332)),
@@ -306,7 +307,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       seen.add(song.albumId);
     }
     if (firstAlbumId == null) return;
-    final url = _apiService.getArtworkUrl(firstAlbumId);
+    final url = _apiService.getArtworkUrl(firstAlbumId, fit: 100);
     final color =
         await extractDominantColor(CachedNetworkImageProvider(url));
     if (!mounted || color == null) return;
@@ -355,7 +356,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
           width: mosaicSize,
           height: mosaicSize,
           child: CachedNetworkImage(
-            imageUrl: _apiService.getArtworkUrl(albumIds.first),
+            imageUrl: _apiService.getArtworkUrl(albumIds.first, fit: mosaicSize),
             fit: BoxFit.cover,
             placeholder: (context, url) =>
                 Container(color: const Color(0xFF1a2332)),
@@ -384,7 +385,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             physics: const NeverScrollableScrollPhysics(),
             children: albumIds.take(4).map((albumId) {
               return CachedNetworkImage(
-                imageUrl: _apiService.getArtworkUrl(albumId),
+                imageUrl: _apiService.getArtworkUrl(albumId, fit: mosaicSize),
                 fit: BoxFit.cover,
                 placeholder: (context, url) =>
                     Container(color: const Color(0xFF1a2332)),
@@ -476,7 +477,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
     Widget cover(int id) => Expanded(
           child: CachedNetworkImage(
-            imageUrl: _apiService.getArtworkUrl(id),
+            imageUrl: _apiService.getArtworkUrl(id, px: 1200),
             fit: BoxFit.cover,
             memCacheWidth: 1200,
             placeholder: (context, url) =>
@@ -552,7 +553,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             ClipRRect(
               borderRadius: BorderRadius.circular(4),
               child: CachedNetworkImage(
-                imageUrl: _apiService.getArtworkUrl(song.albumId),
+                imageUrl: _apiService.getArtworkUrl(song.albumId, fit: 50),
                 width: 50,
                 memCacheWidth: 100,
                 height: 50,
@@ -625,6 +626,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             MusicContextMenu(
               itemType: 'song',
               itemId: song.id,
+              song: song,
               itemName: song.displayTitle,
               audioPlayerService: widget.audioPlayerService,
               onMoveToPosition: () =>
@@ -752,9 +754,21 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     }
   }
 
+  /// The playlist row this exact song object came from. A playlist can list
+  /// a song twice, and matching by id would pick the first copy (Dec 2026).
+  int? _rowPositionOf(Song song) {
+    for (final item in _allItems) {
+      if (item['available'] == true && identical(item['song'], song)) {
+        return item['position'] as int?;
+      }
+    }
+    return null;
+  }
+
   Future<void> _removeSong(Song song) async {
     try {
-      await _apiService.removeSongFromPlaylist(widget.playlistId, song.id);
+      await _apiService.removeSongFromPlaylist(widget.playlistId, song.id,
+          position: _rowPositionOf(song));
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -890,7 +904,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                                   borderRadius: BorderRadius.circular(4),
                                   child: CachedNetworkImage(
                                     imageUrl: _apiService.getArtworkUrl(
-                                      song.albumId,
+                                      song.albumId, fit: 40,
                                     ),
                                     width: 40,
                                     height: 40,
@@ -924,18 +938,20 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                                   try {
                                     // Get actual playlist position before removing
                                     final actualPosition =
-                                        _allItems.firstWhere(
-                                              (item) =>
-                                                  item['available'] == true &&
-                                                  (item['song'] as Song).id ==
-                                                      oldSong.id,
-                                            )['position']
-                                            as int;
+                                        _rowPositionOf(oldSong) ??
+                                            _allItems.firstWhere(
+                                                  (item) =>
+                                                      item['available'] == true &&
+                                                      (item['song'] as Song).id ==
+                                                          oldSong.id,
+                                                )['position']
+                                                as int;
 
                                     // Remove old song
                                     await _apiService.removeSongFromPlaylist(
                                       widget.playlistId,
                                       oldSong.id,
+                                      position: actualPosition,
                                     );
 
                                     // Add new song at the same position
@@ -1203,8 +1219,14 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
     if (confirmed != true) return;
 
     try {
-      for (final song in selectedSongs) {
-        await _apiService.removeSongFromPlaylist(widget.playlistId, song.id);
+      // Bottom-up: each remove shifts the rows below it up by one, so
+      // removing from the end keeps the other positions valid.
+      final targets = [
+        for (final song in selectedSongs) (song: song, pos: _rowPositionOf(song)),
+      ]..sort((a, b) => (b.pos ?? -1).compareTo(a.pos ?? -1));
+      for (final t in targets) {
+        await _apiService.removeSongFromPlaylist(widget.playlistId, t.song.id,
+            position: t.pos);
       }
 
       if (mounted) {
@@ -2959,7 +2981,7 @@ class _UnavailableTrackTileState extends State<_UnavailableTrackTile>
                                     borderRadius: BorderRadius.circular(4),
                                     child: CachedNetworkImage(
                                       imageUrl: _apiService.getArtworkUrl(
-                                        song.albumId,
+                                        song.albumId, fit: 40,
                                       ),
                                       width: 40,
                                       height: 40,
@@ -3000,7 +3022,12 @@ class _UnavailableTrackTileState extends State<_UnavailableTrackTile>
               ),
               actions: [
                 TextButton(
-                  onPressed: () => Navigator.pop(context),
+                  // Same cleanup as Back: a search typed in the last 500 ms
+                  // still fired after Cancel.
+                  onPressed: () {
+                    debounceTimer?.cancel();
+                    Navigator.pop(context);
+                  },
                   child: const Text('Cancel'),
                 ),
               ],

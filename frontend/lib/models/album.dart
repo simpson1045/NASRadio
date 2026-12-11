@@ -3,7 +3,12 @@ class Album {
   final String title;
   final int artistId;
   final String artistName;
+  /// The year shown everywhere: the ORIGINAL release (albums.original_year,
+  /// from MusicBrainz) when known, else the tagged year. Tags on reissues
+  /// carry the remaster's year (Boston's Third Stage said 2014, Dec 3, 2026).
   final int? year;
+  /// The tagged year when it differs from the original: "Remastered 2014".
+  final int? remasterYear;
   final int songCount;
   final String? artworkPath;
   final String? createdAt;
@@ -28,6 +33,7 @@ class Album {
     required this.artistId,
     required this.artistName,
     this.year,
+    this.remasterYear,
     required this.songCount,
     this.artworkPath,
     this.createdAt,
@@ -67,7 +73,12 @@ class Album {
       title: json['title'],
       artistId: json['artist_id'],
       artistName: json['artist_name'],
-      year: json['year'],
+      year: json['original_year'] ?? json['year'],
+      remasterYear: (json['original_year'] is int &&
+              json['year'] is int &&
+              json['year'] != json['original_year'])
+          ? json['year']
+          : null,
       songCount: json['song_count'] ?? 0,
       artworkPath: json['artwork_path'],
       createdAt: json['created_at'],

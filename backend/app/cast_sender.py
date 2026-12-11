@@ -41,6 +41,7 @@ Ambiguity rule (per simpson1045): albums win over songs — "5150" is the album.
 """
 
 from app.balanced_shuffle import balanced_shuffle
+import difflib
 import json
 import os
 import random
@@ -83,7 +84,7 @@ def _resolve_host(requested=None):
     if not host:
         raise CastNotConfigured("No cast device configured — set the default "
                                 "cast device in Settings → Cast, or pass \"device\"")
-    # Non-Chromecast players (the NASRadio TV app on ELKO) go by name; their
+    # Non-Chromecast players (the NASRadio TV app on the TV PC) go by name; their
     # sessions run over Socket.IO (cast_relay).
     return _relay_host(host) or host
 
@@ -266,6 +267,7 @@ class HeadlessCastSession:
         self.capabilities = {}        # the receiver's CAPABILITIES message
         self.station_query = None
         self.position = 0.0          # media currentTime at position_at
+        self.user_id = None          # who cast it (audiobook progress is per user)
         self.position_at = time.time()
         self._hb_ticks = 0
         self._receiver_status_seen = False
@@ -376,6 +378,7 @@ class HeadlessCastSession:
                     self._send(NS_MEDIA, {"type": "GET_STATUS",
                                           "requestId": self._next_req()})
                     _save_state(self)
+                    _save_spoken_progress(self)
                 if not self._healing and _wedged(self):
                     self._healing = True
                     eventlet.spawn_n(_heal, self)
@@ -477,6 +480,8 @@ class HeadlessCastSession:
                     # Covers first LOAD, our jumps, AND the TV's UP_NEXT
                     # self-advance — lyrics ride along on every track.
                     if self.current_song_id != prev and self.current_song_id > 0:
+                        eventlet.spawn_n(self._record_cast_play, prev, prev_position,
+                                         self.current_song_id)
                         eventlet.spawn_n(self._push_lyrics, self.current_song_id)
                         eventlet.spawn_n(self._prefetch_next_lyrics)
                         # The TV self-advances by shifting items off the
@@ -591,6 +596,12 @@ class HeadlessCastSession:
         retry gives up at ~30s, so we push unprompted when it lands."""
         if song_id in self._wf_pending:
             return
+        if _is_spoken_song(song_id):
+            # A 15-hour book would be decoded whole for a waveform: a flat bar
+            # (the receiver draws it as a plain scrubber), instantly.
+            self.send_custom({"type": "WAVEFORM", "songId": song_id,
+                              "data": [0.5] * 200})
+            return
         self._wf_pending.add(song_id)
         try:
             deadline = time.time() + 120
@@ -608,6 +619,29 @@ class HeadlessCastSession:
         finally:
             self._wf_pending.discard(song_id)
 
+    def _record_cast_play(self, prev_id, prev_pos, new_id):
+        """Casts the server runs itself never reached play_history: only the
+        apps reported plays (/api/track-play), so months of TV listening were
+        missing from Wrapped (Dec 3, 2026). Record them the way the apps do:
+        a start for the new track, a completion for the one that ended.
+        Music only; books and podcasts keep their own progress."""
+        if self.kind in SPOKEN_KINDS:
+            return
+        try:
+            from app.analytics import Analytics
+            a = Analytics()
+            if prev_id and prev_id > 0:
+                dur = next((q.get("duration") for q in self.queue
+                            if q.get("id") == prev_id), None)
+                if dur:
+                    pct = 100 if prev_pos >= dur - 15 else int(
+                        max(0.0, min(100.0, prev_pos / dur * 100)))
+                    a.track_play_complete(prev_id, pct)
+            if new_id and new_id > 0:
+                a.track_play_start(new_id)
+        except Exception as e:
+            print(f"📺 [cast-sender] play history not recorded: {e}")
+
     def _push_lyrics(self, song_id, attempt=0):
         """Send cached synced lyrics (or a clear) for a track. The
         receiver stores them hidden until TOGGLE_LYRICS.
@@ -620,6 +654,13 @@ class HeadlessCastSession:
             return
         if attempt and self.current_song_id != song_id:
             return  # the song moved on before the retry
+        if _is_spoken_song(song_id):
+            self._lyrics_sent_for = song_id
+            try:
+                self.send_custom({"type": "LYRICS", "synced": None})
+            except Exception:
+                pass
+            return
         try:
             synced = _synced_lyrics_for(song_id)
         except LyricsLookupFailed as e:
@@ -747,7 +788,7 @@ _state_writer_busy = False
 
 
 def _state_path(host=None):
-    """The TV keeps the original file; a relay player (ELKO) gets its own,
+    """The TV keeps the original file; a relay player (the TV PC) gets its own,
     so one can't overwrite the other's place in a queue."""
     name = _relay_host(host) if host else None
     if name:
@@ -795,7 +836,7 @@ def _load_state(host=None):
 
 
 # What was playing before a new play replaced it, newest first, per player.
-# Nov 14, 2026: testing a one-song play meant losing Matt's Mix (806 tracks,
+# Nov 14, 2026: testing a one-song play meant losing simpson1045's Mix (806 tracks,
 # shuffled) - the state file only remembers the current cast. Now anything
 # that throws a queue away stashes it here first, and /api/cast/resume
 # {"previous": true} puts it back: same queue, track and second. Kept to 5
@@ -972,7 +1013,7 @@ def _get_session(host, wake=True):
         _sessions.pop(host, None)
     if wake and not _relay_host(host):
         _wake_the_room(host)
-    elif wake:  # ELKO: music mode via ADMS, desktop app paused (cast_relay)
+    elif wake:  # the TV PC: music mode via ADMS, desktop app paused (cast_relay)
         from app.cast_relay import prepare_room
         prepare_room(_relay_host(host))
     s = _new_session(host)
@@ -1080,7 +1121,7 @@ def _reattach_loop(host, dead, tries=30, every=20):
 # another sender taking over, and it re-checks the TV before acting.
 IDLE_HEAL_AFTER_SEC = 45
 # The receiver said ERROR: the track can't play (Nov 21, 2026: a Dolby Atmos
-# .m4a on ELKO, whose Chromium has no E-AC-3 decoder). No point waiting 45 s.
+# .m4a on the TV PC, whose Chromium has no E-AC-3 decoder). No point waiting 45 s.
 IDLE_HEAL_AFTER_ERROR_SEC = 8
 HEAL_WINDOW_SEC = 600
 # Reloads + skips per window. Until Nov 21 it was 1 reload, then nothing:
@@ -1530,8 +1571,8 @@ def _special_waveform(artist, album, title):
 
 
 # The latest CAPABILITIES each player sent, by host. A receiver sends them
-# once per connect, but every cast makes a new session: ELKO's TrueHD Atmos
-# went out as the DD+ sidecar because the new session never heard ELKO say
+# once per connect, but every cast makes a new session: the TV PC's TrueHD Atmos
+# went out as the DD+ sidecar because the new session never heard the TV PC say
 # 'passthrough: mpv' (Nov 21, 2026).
 _capabilities_by_host = {}
 
@@ -1542,16 +1583,16 @@ def _song_media_message(song, token, session=None):
     # passes them through to the Denon untouched. Multichannel PCM instead
     # requests quality=cast, which serves the E-AC-3 sidecar if one exists
     # (raw >2ch PCM gets folded to stereo by the TV). Stereo stays lossless.
-    # A relay player (the NASRadio TV app on ELKO) always gets the original:
+    # A relay player (the NASRadio TV app on the TV PC) always gets the original:
     # its Chromium audio can't decode the E-AC-3 sidecar but plays
-    # multichannel FLAC (Oct 31: 5.1 "Time" sat IDLE on ELKO).
+    # multichannel FLAC (Oct 31: 5.1 "Time" sat IDLE on the TV PC).
     _codec = (song.get("audio_codec") or "").lower()
     _multich = (song.get("audio_channels") or 2) > 2
     _relay = session is not None and bool(_relay_host(session.host))
     _quality = ("cast" if (_multich and not _relay and _codec not in ("eac3", "ac3"))
                 else "lossless")
     # Phase 3 (Nov 21, 2026): a relay player that plays through mpv (the
-    # NASRadio TV app on ELKO says passthrough "mpv") gets the untouched
+    # NASRadio TV app on the TV PC says passthrough "mpv") gets the untouched
     # original for everything: Dolby (incl. Atmos, TrueHD) and DTS go to the
     # Denon as bitstreams. "lossless" would swap TrueHD for the DD+ sidecar.
     _caps = ((getattr(session, "capabilities", None) or None)
@@ -1606,6 +1647,7 @@ def _song_media_message(song, token, session=None):
 _SONG_COLS = ("s.id, s.title, s.track_number, s.disc_number, s.file_path, "
               "s.is_explicit, s.is_hdcd, s.audio_codec, s.audio_channels, "
               "s.is_atmos, s.artist_id, s.album_id, "
+              "s.duration, s.source_type, s.podcast_episode_id, "
               "ar.name AS artist_name, al.title AS album_title, "
               "(SELECT sa.integrated_loudness_lufs FROM song_analysis sa "
               " WHERE sa.song_id = s.id LIMIT 1) AS rg_lufs")
@@ -1668,14 +1710,280 @@ def _song_with_artist(cur, q):
     return None
 
 
-def resolve_query(q, kind="auto"):
-    """'5150' → {'kind': 'album', 'label': ..., 'songs': [...]}.
-    Albums beat songs on ambiguity (simpson1045's call). Stations resolve from
-    the saved stations table."""
+# ── Spoken word: audiobooks + podcasts (Nov 29, 2026) ─────────────────
+# Before this, "play my book" from another Claude searched the MUSIC library
+# only, found nothing, and cast a music playlist instead. Books and episodes
+# are songs rows (source_type 'audiobook' / 'podcast'); they resolve only by
+# an explicit kind, so they can never hijack a music request.
+SPOKEN_KINDS = ("book", "podcast")
+_CURRENT_BOOK_WORDS = {"", "my book", "book", "current", "current book", "resume",
+                       "continue", "last", "the book", "my audiobook"}
+_spoken_ids = {}
+
+
+def _is_spoken_song(song_id):
+    """True for audiobook / podcast rows (cached)."""
+    if song_id in _spoken_ids:
+        return _spoken_ids[song_id]
+    try:
+        db = _get_db()
+        conn = db.get_connection()
+        try:
+            cur = db.get_cursor(conn)
+            cur.execute("SELECT source_type FROM songs WHERE id = %s", (song_id,))
+            row = cur.fetchone()
+        finally:
+            conn.close()
+        val = bool(row and row["source_type"] in ("audiobook", "podcast"))
+    except Exception:
+        return False
+    if len(_spoken_ids) > 5000:
+        _spoken_ids.clear()
+    _spoken_ids[song_id] = val
+    return val
+
+
+def _chapters_for(song_id):
+    """[{'start': s, 'title': t}] incl. an 'Intro' for a gap before the first
+    marker (ASOT's chapters start at 1:10) - same list the app shows."""
     db = _get_db()
     conn = db.get_connection()
     try:
         cur = db.get_cursor(conn)
+        cur.execute("""SELECT start_time_seconds, title FROM song_chapters
+                        WHERE song_id = %s ORDER BY order_index""", (song_id,))
+        ch = [{"start": int(r["start_time_seconds"] or 0),
+               "title": (r["title"] or "").strip()} for r in cur.fetchall()]
+    finally:
+        conn.close()
+    for i, c in enumerate(ch):
+        if not c["title"]:
+            c["title"] = f"Chapter {i + 1}"
+    if ch and ch[0]["start"] > 5:
+        ch.insert(0, {"start": 0, "title": "Intro"})
+    return ch
+
+
+def _norm(t):
+    return re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
+
+
+def _resolve_book(cur, q, user_id):
+    cur.execute(
+        f"""SELECT {_SONG_COLS}, b.author, b.narrator, b.series, b.series_index,
+                   b.is_companion,
+                   COALESCE(p.position_seconds, 0) AS position,
+                   COALESCE(p.finished, FALSE) AS finished, p.updated_at AS progress_at
+              FROM audiobooks b
+              JOIN songs s ON s.id = b.song_id
+              JOIN artists ar ON ar.id = s.artist_id
+              JOIN albums al ON al.id = s.album_id
+              LEFT JOIN audiobook_progress p ON p.song_id = s.id AND p.user_id = %s
+             WHERE NOT b.missing""", (user_id,))
+    books = [dict(r) for r in cur.fetchall()]
+    if not books:
+        return None
+    nq = _norm(q)
+
+    def in_progress(b):
+        return b["position"] > 0 and not b["finished"]
+
+    if nq in _CURRENT_BOOK_WORDS:
+        started = sorted((b for b in books if in_progress(b) and b["progress_at"]),
+                         key=lambda b: b["progress_at"], reverse=True)
+        pick = started[0] if started else None
+    else:
+        def title_score(b):
+            t = _norm(b["title"])
+            if t == nq:
+                return 3.0
+            if nq and nq in t:
+                return 2.0
+            return difflib.SequenceMatcher(None, nq, t).ratio()
+        by_title = max(books, key=title_score)
+        # A series name means the series (the book you're in, else Book 1),
+        # not a title that happens to contain it ("Percy Jackson" picked the
+        # companion "Percy Jackson's Greek Gods").
+        series_hit = any(nq and nq in _norm(b["series"]) for b in books)
+        if title_score(by_title) >= 3.0 or (title_score(by_title) >= 0.75 and not series_hit):
+            pick = by_title
+        else:
+            group = [b for b in books
+                     if nq and (nq in _norm(b["series"]) or nq in _norm(b["author"]))]
+            if not group:
+                pick = by_title if title_score(by_title) >= 0.5 else None
+            else:
+                started = sorted((b for b in group if in_progress(b) and b["progress_at"]),
+                                 key=lambda b: b["progress_at"], reverse=True)
+                unfinished = sorted(
+                    (b for b in group if not b["finished"] and not b["is_companion"]),
+                    key=lambda b: (b["series_index"] is None, b["series_index"] or 0))
+                pick = (started[0] if started else
+                        unfinished[0] if unfinished else group[0])
+    if not pick:
+        return None
+    dur = int(pick.get("duration") or 0)
+    start = int(pick["position"]) if (in_progress(pick)
+                                      and (not dur or pick["position"] < dur - 30)) else 0
+    return {"kind": "book",
+            "label": f"{pick['title']} — {pick['author']}",
+            "source": {"type": "book", "id": pick["id"], "name": pick["title"],
+                       "author": pick["author"]},
+            "songs": [pick],
+            "start_time": start}
+
+
+def _resolve_podcast(cur, q):
+    m = re.search(r"\b(\d{2,5})\b", q or "")
+    num = m.group(1) if m else None
+    feed_q = _norm(re.sub(r"\b(\d{2,5}|latest|newest|new|last|episode|ep|the|"
+                          r"podcast|show)\b", " ", q or "", flags=re.I))
+    cur.execute("SELECT id, title FROM rss_feeds")
+    feeds = [dict(r) for r in cur.fetchall()]
+    if feed_q:
+        def feed_score(f):
+            t = _norm(f["title"])
+            initials = "".join(w[0] for w in t.split())
+            if feed_q in (t, initials.replace(" ", "")) or feed_q.replace(" ", "") == initials:
+                return 3.0
+            if feed_q in t:
+                return 2.0
+            return difflib.SequenceMatcher(None, feed_q, t).ratio()
+        best = max(feeds, key=feed_score) if feeds else None
+        if not best or feed_score(best) < 0.6:
+            return None
+        feed_ids = [best["id"]]
+    else:
+        feed_ids = [f["id"] for f in feeds]
+    if not feed_ids:
+        return None
+    cur.execute(
+        """SELECT e.id, e.title, e.played_position, e.is_completed, f.title AS feed
+             FROM rss_episodes e JOIN rss_feeds f ON f.id = e.feed_id
+            WHERE e.feed_id = ANY(%s) AND (%s::text IS NULL OR e.title ILIKE %s)
+              AND EXISTS (SELECT 1 FROM songs s WHERE s.podcast_episode_id = e.id)
+            ORDER BY e.published_at DESC NULLS LAST, e.id DESC LIMIT 1""",
+        (feed_ids, num, f"%{num}%" if num else None))
+    ep = cur.fetchone()
+    if not ep:
+        return None
+    cur.execute(
+        f"""SELECT {_SONG_COLS} FROM songs s
+             JOIN artists ar ON ar.id = s.artist_id
+             JOIN albums al ON al.id = s.album_id
+            WHERE s.podcast_episode_id = %s ORDER BY s.id LIMIT 1""", (ep["id"],))
+    song = cur.fetchone()
+    if not song:
+        return None
+    song = dict(song)
+    start = 0 if ep["is_completed"] else int(ep["played_position"] or 0)
+    return {"kind": "podcast",
+            "label": f"{ep['feed']} — {ep['title']}",
+            "source": {"type": "podcast", "id": song["id"], "name": ep["title"],
+                       "feed": ep["feed"], "episode_id": ep["id"]},
+            "songs": [song],
+            "start_time": start}
+
+
+def _save_spoken_progress(s):
+    """Book / episode position from a cast we own, every ~10 s (heartbeat)."""
+    try:
+        if s.kind not in SPOKEN_KINDS or not s.queue or s.joined:
+            return
+        song = s.queue[0]
+        if s.current_song_id != song["id"] or s.player_state not in ("PLAYING", "PAUSED", "BUFFERING"):
+            return
+        pos = int(s.position_now())
+        if pos <= 0:
+            return
+        dur = int(song.get("duration") or 0)
+        finished = dur > 0 and pos >= dur - 60
+        db = _get_db()
+        conn = db.get_connection()
+        try:
+            cur = db.get_cursor(conn)
+            if s.kind == "book":
+                cur.execute(
+                    """INSERT INTO audiobook_progress
+                           (user_id, song_id, position_seconds, finished, updated_at)
+                       VALUES (%s, %s, %s, %s, NOW())
+                       ON CONFLICT (user_id, song_id) DO UPDATE SET
+                           position_seconds = EXCLUDED.position_seconds,
+                           finished = EXCLUDED.finished, updated_at = NOW()""",
+                    (s.user_id or 1, song["id"], pos, finished))
+            else:
+                ep = song.get("podcast_episode_id")
+                if ep:
+                    cur.execute("UPDATE rss_episodes SET played_position = %s, "
+                                "is_completed = %s WHERE id = %s",
+                                (pos, 1 if finished else 0, ep))
+                cur.execute("UPDATE songs SET played_position = %s, is_completed = %s "
+                            "WHERE id = %s", (pos, 1 if finished else 0, song["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"📺 [cast-sender] spoken progress save failed: {e}")
+
+
+def _chapter_target(chapters, pos, action, number=None):
+    """Seek target (seconds) for restart / next / previous / goto."""
+    if not chapters:
+        raise RuntimeError("this has no chapters")
+    starts = [c["start"] for c in chapters]
+    idx = 0
+    for i, st in enumerate(starts):
+        if st <= pos:
+            idx = i
+    if action == "restart":
+        return starts[idx], idx
+    if action == "next":
+        if idx + 1 >= len(starts):
+            raise RuntimeError("already in the last chapter")
+        return starts[idx + 1], idx + 1
+    if action == "previous":
+        j = max(0, idx - 1)
+        return starts[j], j
+    if action == "goto":
+        n = int(number or 0)
+        if not 1 <= n <= len(starts):
+            raise RuntimeError(f"chapter {n} doesn't exist (1-{len(starts)})")
+        return starts[n - 1], n - 1
+    raise RuntimeError(f"unknown chapter action {action!r}")
+
+
+def _spoken_status(s):
+    song = s.queue[0] if s.queue else None
+    if not song or s.kind not in SPOKEN_KINDS:
+        return None
+    pos = int(s.position_now())
+    dur = int(song.get("duration") or 0)
+    out = {"kind": s.kind, "position": pos, "duration": dur,
+           "left": max(0, dur - pos) if dur else None}
+    try:
+        ch = _chapters_for(song["id"])
+    except Exception:
+        ch = []
+    if ch:
+        _, idx = _chapter_target(ch, pos, "restart")
+        out["chapter"] = {"number": idx + 1, "of": len(ch), "title": ch[idx]["title"],
+                          "starts_at": ch[idx]["start"]}
+    return out
+
+
+def resolve_query(q, kind="auto", user_id=None):
+    """'5150' → {'kind': 'album', 'label': ..., 'songs': [...]}.
+    Albums beat songs on ambiguity (simpson1045's call). Stations resolve from
+    the saved stations table. Books / podcasts resolve only by kind."""
+    db = _get_db()
+    conn = db.get_connection()
+    try:
+        cur = db.get_cursor(conn)
+
+        if kind in ("book", "audiobook"):
+            return _resolve_book(cur, q, user_id or 1)
+        if kind == "podcast":
+            return _resolve_podcast(cur, q)
 
         if kind in ("auto", "album"):
             cur.execute(
@@ -1870,14 +2178,15 @@ def _party_shuffle_songs(limit=25):
 
 # ── Cast operations ────────────────────────────────────────────────────
 
-def _cast_songs(session, songs, label=None, kind=None, source=None, shuffled=False, start=0):
+def _cast_songs(session, songs, label=None, kind=None, source=None, shuffled=False, start=0,
+                current_time=0):
     session.queue = list(songs)
     session.label, session.kind, session.station_query = label, kind, None
     session.source, session.shuffled = source, bool(shuffled)
     session._heal_times, session._heal_gave_up = [], False
     session._heal_song = None
     session._station_poll_gen += 1  # songs playing → any station poll dies
-    song = _load_queue_index(session, start)
+    song = _load_queue_index(session, start, current_time)
     _save_state(session)
     return song
 
@@ -1989,12 +2298,14 @@ def cast_play():
     kind = (data.get("type") or "auto").lower()
     host = _resolve_host(data.get("device"))
     wake = data.get("wake", True)
-    if not q:
+    if not q and kind not in ("book", "audiobook"):
         return jsonify({"error": "query required"}), 400
 
-    resolved = resolve_query(q, kind)
+    resolved = resolve_query(q, kind, _request_user_id())
     if not resolved:
-        return jsonify({"error": f"nothing in the library matches '{q}'"}), 404
+        what = ("no audiobook" if kind in ("book", "audiobook")
+                else "no podcast episode" if kind == "podcast" else "nothing in the library")
+        return jsonify({"error": f"{what} matches '{q}'"}), 404
 
     # type:"song" means that one track (Nov 14, 2026: Caribbean Queen queued
     # all 45 tracks of its album). with_album:true opts back into the album
@@ -2043,16 +2354,20 @@ def cast_play():
         return jsonify({"ok": True, "casting": resolved["label"],
                         "kind": "station", "device": host})
 
+    session.user_id = _request_user_id() or 1
+    resume_at = int(resolved.get("start_time") or 0)
     first = _cast_songs(session, resolved["songs"],
                         label=resolved["label"], kind=resolved["kind"],
                         source=resolved.get("source"),
-                        shuffled=bool(data.get("shuffle")), start=start)
+                        shuffled=bool(data.get("shuffle")), start=start,
+                        current_time=resume_at)
     print(f"📺 [cast-sender] Casting {resolved['label']} "
-          f"({len(resolved['songs'])} tracks) → {host}")
+          f"({len(resolved['songs'])} tracks) → {host}"
+          + (f" from {resume_at}s" if resume_at else ""))
     return jsonify({
         "ok": True, "kind": resolved["kind"], "casting": resolved["label"],
         "first_track": first["title"], "queued": len(resolved["songs"]),
-        "device": host,
+        "device": host, "resumes_at": resume_at,
     })
 
 
@@ -2456,10 +2771,16 @@ def cast_song_info(song_id):
     try:
         cur = db.get_cursor(conn)
         cur.execute(
-            """SELECT al.year, al.original_year FROM songs s
+            """SELECT al.year, al.original_year, s.source_type, s.duration
+                 FROM songs s
                JOIN albums al ON al.id = s.album_id
                WHERE s.id = %s""", (song_id,))
         row = cur.fetchone()
+        book = None
+        if row and row["source_type"] == "audiobook":
+            cur.execute("""SELECT author, narrator, series, series_index, is_companion
+                             FROM audiobooks WHERE song_id = %s""", (song_id,))
+            book = cur.fetchone()
     finally:
         conn.close()
 
@@ -2470,10 +2791,27 @@ def cast_song_info(song_id):
     original = ok(row["original_year"]) if row else None
     # album_year is what the TV shows: the original release year when
     # MusicBrainz knows it (Reckless (Deluxe) -> 1984, not 2014).
-    return jsonify({"song_id": song_id,
-                    "album_year": original or tagged,
-                    "original_year": original,
-                    "release_year": tagged})
+    out = {"song_id": song_id,
+           "album_year": original or tagged,
+           "original_year": original,
+           "release_year": tagged}
+    # Books and podcasts: the TV switches to its chapter layout (works for a
+    # phone-started cast too - the receiver asks this for every song).
+    if row and row["source_type"] in ("audiobook", "podcast"):
+        spoken = {"kind": "book" if row["source_type"] == "audiobook" else "podcast",
+                  "duration": int(row["duration"] or 0),
+                  "chapters": [{"s": c["start"], "t": c["title"]}
+                               for c in _chapters_for(song_id)]}
+        if book:
+            idx = book["series_index"]
+            spoken.update({
+                "author": book["author"], "narrator": book["narrator"],
+                "series": book["series"],
+                "seriesLabel": ("Companion" if book["is_companion"] else
+                                f"Book {idx:g}" if idx is not None else None)})
+        out["spoken"] = spoken
+        out["album_year"] = None
+    return jsonify(out)
 
 
 @cast_api.route("/api/cast/resume", methods=["POST"])
@@ -2528,7 +2866,7 @@ def cast_resume():
 
 def _confirm_playing(s, wait=3.0):
     """Ask the receiver itself, not our cached player_state, whether its
-    clock is moving. Nov 14, 2026: ELKO reported PLAYING after a resume
+    clock is moving. Nov 14, 2026: the TV PC reported PLAYING after a resume
     while the room was silent, and 'resume OK' sent Claude off thinking it
     worked. confirmed: True (moving) / False (stuck) / None (can't tell:
     no session, no reply, or a receiver too old to report currentTime)."""
@@ -2564,6 +2902,45 @@ def cast_seek():
         return jsonify({"error": "position (seconds) required"}), 400
     s.media_command("SEEK", currentTime=max(0.0, position))
     return jsonify({"ok": True, "position": position})
+
+
+@cast_api.route("/api/cast/skip", methods=["POST"])
+def cast_skip():
+    """{seconds: +30 | -10 | ...}: jump from where the cast is now."""
+    data = request.get_json(silent=True) or {}
+    s, err = _live_session_or_error(data)
+    if err:
+        return err
+    try:
+        delta = float(data["seconds"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"error": "seconds (+/-) required"}), 400
+    target = max(0.0, s.position_now() + delta)
+    s.media_command("SEEK", currentTime=target)
+    return jsonify({"ok": True, "position": int(target)})
+
+
+@cast_api.route("/api/cast/chapter", methods=["POST"])
+def cast_chapter():
+    """{action: restart | next | previous | goto, number: n (goto, 1-based)}
+    for audiobooks and chaptered podcasts."""
+    data = request.get_json(silent=True) or {}
+    s, err = _live_session_or_error(data)
+    if err:
+        return err
+    sid = s.current_song_id
+    if not sid:
+        return jsonify({"error": "nothing is playing"}), 409
+    try:
+        chapters = _chapters_for(sid)
+        target, idx = _chapter_target(chapters, s.position_now(),
+                                      (data.get("action") or "restart").lower(),
+                                      data.get("number"))
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 409
+    s.media_command("SEEK", currentTime=float(target))
+    return jsonify({"ok": True, "chapter": idx + 1, "of": len(chapters),
+                    "title": chapters[idx]["title"], "position": target})
 
 
 @cast_api.route("/api/cast/next", methods=["POST"])
@@ -2758,7 +3135,10 @@ def cast_status():
         def _brief(song):
             return {"song_id": song["id"], "title": song.get("title"),
                     "artist": song.get("artist_name"),
-                    "album": song.get("album_title")}
+                    "album": song.get("album_title"),
+                    "album_id": song.get("album_id"),
+                    "source_type": song.get("source_type"),
+                    "duration": song.get("duration")}
         now_playing = _brief(s.queue[qpos - 1]) if qpos else None
         up_next = [_brief(q) for q in s.queue[qpos:qpos + 5]] if qpos else []
         out[host] = {
@@ -2766,6 +3146,9 @@ def cast_status():
             "mode": "owner",
             "player_state": s.player_state,
             "current_song_id": s.current_song_id,
+            # The desktop app on the TV PC hosts the TV screen and relays this to
+            # the phone that controls it (Nov 29, 2026).
+            "position": round(s.position_now(), 1),
             "now_playing": now_playing,
             "up_next": up_next,
             "queue_length": len(ids),
@@ -2780,6 +3163,7 @@ def cast_status():
                                       if time.time() - x < HEAL_WINDOW_SEC]),
             "uptime_sec": int(time.time() - s.started_at),
             "last_error": s.last_error,
+            "spoken": _spoken_status(s),
         }
     return jsonify(out)
 

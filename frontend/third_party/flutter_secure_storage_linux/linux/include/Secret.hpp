@@ -63,7 +63,7 @@ public:
     // NASRadio patch (2026-11-24): upstream 1.2.3 used dump(0), which
     // pretty-prints with raw newlines. A no-password GNOME login keyring is
     // kept in a plaintext file that writes secret= values unescaped, so the
-    // newlines corrupted Matt's whole login keyring. Compact + ensure_ascii
+    // newlines corrupted simpson1045's whole login keyring. Compact + ensure_ascii
     // gives one line of plain ASCII (string newlines become \n escapes).
     const std::string output = value.dump(-1, ' ', true);
     g_autoptr(GError) err = nullptr;

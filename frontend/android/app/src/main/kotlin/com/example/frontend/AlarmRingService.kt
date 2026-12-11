@@ -1,5 +1,6 @@
 package com.example.frontend
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -23,6 +24,7 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.util.Log
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
@@ -79,6 +81,14 @@ class AlarmRingService : Service() {
 
         /** {id, label, since, track?, tone?} while ringing, else null. */
         @Volatile var ringing: Map<String, Any?>? = null
+        /** When MainActivity last opened for a ringing alarm (ACTION_RING_UI). */
+        @Volatile var ringUiAt = 0L
+        private const val RING_UI_CHECK_MS = 3000L
+
+        fun ringUiOpened(ctx: Context, how: String) {
+            ringUiAt = System.currentTimeMillis()
+            AlarmLog.i(ctx, "ring screen opened ($how)")
+        }
         @Volatile private var instance: AlarmRingService? = null
 
         fun start(ctx: Context, id: Int, label: String) {
@@ -106,6 +116,7 @@ class AlarmRingService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var alarmId = -1
     private var label = "Alarm"
+    private var sourceName: String? = null
     private var ringStart = 0L
     private var fadeMs = 60_000L
     private var gain = 1f
@@ -171,9 +182,10 @@ class AlarmRingService : Service() {
         hosts = alarm?.optJSONArray("hosts")?.let { h ->
             (0 until h.length()).map { h.optString(it) }.filter { it.isNotEmpty() }
         } ?: emptyList()
+        sourceName = alarm?.optString("sourceName")?.takeIf { it.isNotEmpty() }
         fadeMs = (alarm?.optInt("fadeSeconds", 60) ?: 60) * 1000L
         setAlarmVolume(alarm?.optInt("volume", 50) ?: 50)
-        Log.i(TAG, "ringing id=$id label=$lbl songs=${queue.length()} fade=${fadeMs / 1000}s")
+        AlarmLog.i(this@AlarmRingService, "ringing id=$id label=$lbl songs=${queue.length()} fade=${fadeMs / 1000}s")
 
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -182,6 +194,8 @@ class AlarmRingService : Service() {
             startForeground(NOTIF_ID, notification)
         }
         acquireLocks()
+        logRingState()
+        handler.postDelayed(ringUiCheck, RING_UI_CHECK_MS)
 
         gain = if (fadeMs > 0) MIN_GAIN else 1f
         handler.post(fadeTick)
@@ -262,7 +276,7 @@ class AlarmRingService : Service() {
 
     /** Try the other server address, then the next song; give up to the tone. */
     private fun songFailed(why: String) {
-        Log.w(TAG, "song ${queueIndex} host $hostIndex failed: $why")
+        AlarmLog.w(this@AlarmRingService, "song ${queueIndex} host $hostIndex failed: $why")
         stopMusic()
         val e = entry()
         val isStation = e?.optString("url")?.isNotEmpty() == true
@@ -294,7 +308,7 @@ class AlarmRingService : Service() {
             "station" to e.optBoolean("station", false),
             "index" to queueIndex,
         )
-        Log.i(TAG, "music: ${e.optString("title")} (host $hostIndex)")
+        AlarmLog.i(this@AlarmRingService, "music: ${e.optString("title")} (host $hostIndex)")
         if (tone != null || toneGen != null) {
             stopTone()
             stopVibration()
@@ -316,7 +330,7 @@ class AlarmRingService : Service() {
     /** The phone's own alarm sound, looping on the ALARM stream, plus vibration. */
     private fun fallback(reason: String) {
         if (tone != null || toneGen != null) return
-        Log.i(TAG, "fallback tone: $reason")
+        AlarmLog.i(this@AlarmRingService, "fallback tone: $reason")
         toneReason = reason
         startVibration()
         val candidates = listOfNotNull(
@@ -343,7 +357,7 @@ class AlarmRingService : Service() {
                 publish()
                 return
             } catch (e: Exception) {
-                Log.w(TAG, "tone $uri failed: $e")
+                AlarmLog.w(this@AlarmRingService, "tone $uri failed: $e")
             }
         }
         // Last resort: a generated beep every 2 s. Never silent.
@@ -357,7 +371,7 @@ class AlarmRingService : Service() {
             }
             handler.post(beep)
         } catch (e: Exception) {
-            Log.e(TAG, "even ToneGenerator failed: $e")
+            AlarmLog.e(this@AlarmRingService, "even ToneGenerator failed: $e")
         }
         publish()
     }
@@ -383,7 +397,7 @@ class AlarmRingService : Service() {
             val level = Math.round(max * pct.coerceIn(0, 100) / 100f).coerceIn(1, max)
             am.setStreamVolume(AudioManager.STREAM_ALARM, level, 0)
         } catch (e: Exception) {
-            Log.w(TAG, "could not set alarm volume: $e")
+            AlarmLog.w(this@AlarmRingService, "could not set alarm volume: $e")
         }
     }
 
@@ -417,7 +431,7 @@ class AlarmRingService : Service() {
                 vibrator().vibrate(pattern, 0)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "vibration failed: $e")
+            AlarmLog.w(this@AlarmRingService, "vibration failed: $e")
         }
     }
 
@@ -443,7 +457,7 @@ class AlarmRingService : Service() {
             }
             wifiLock?.acquire()
         } catch (e: Exception) {
-            Log.w(TAG, "wifi lock failed: $e")
+            AlarmLog.w(this@AlarmRingService, "wifi lock failed: $e")
         }
     }
 
@@ -471,6 +485,61 @@ class AlarmRingService : Service() {
         } catch (e: Exception) { }
     }
 
+    private fun ringUiIntent() = Intent(this, MainActivity::class.java)
+        .setAction(ACTION_RING_UI)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        .putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
+        .putExtra(AlarmScheduler.EXTRA_LABEL, label)
+
+    /** What Android weighs when it picks full screen or a banner. */
+    private fun logRingState() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val dnd = when (nm.currentInterruptionFilter) {
+                NotificationManager.INTERRUPTION_FILTER_ALL -> "off"
+                NotificationManager.INTERRUPTION_FILTER_PRIORITY -> "priority only"
+                NotificationManager.INTERRUPTION_FILTER_ALARMS -> "alarms only"
+                NotificationManager.INTERRUPTION_FILTER_NONE -> "total silence"
+                else -> "unknown"
+            }
+            val fsi = Build.VERSION.SDK_INT < 34 || nm.canUseFullScreenIntent()
+            val importance = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                nm.getNotificationChannel(CHANNEL_ID)?.importance else null
+            AlarmLog.i(this,
+                "state: screen ${if (pm.isInteractive) "on" else "off"}, " +
+                "${if (km.isKeyguardLocked) "locked" else "unlocked"}, DND $dnd, " +
+                "full-screen ${if (fsi) "allowed" else "BLOCKED"}, " +
+                "overlay ${if (Settings.canDrawOverlays(this)) "allowed" else "off"}, " +
+                "channel importance $importance")
+        } catch (e: Exception) {
+            AlarmLog.w(this, "state check failed: $e")
+        }
+    }
+
+    /**
+     * Full screen vs banner is Android's call (the full-screen intent), and
+     * on Dec 3, 2026 it gave a banner on a locked, asleep phone. If the ring
+     * screen hasn't opened, open it ourselves: "display over other apps"
+     * exempts the app from Android's block on background activity starts.
+     */
+    private val ringUiCheck = Runnable {
+        if (ringing == null || ringUiAt >= ringStart) return@Runnable
+        val secs = RING_UI_CHECK_MS / 1000
+        if (Settings.canDrawOverlays(this)) {
+            try {
+                startActivity(ringUiIntent())
+                AlarmLog.w(this, "ring screen hadn't opened after ${secs}s: opened it directly")
+            } catch (e: Exception) {
+                AlarmLog.e(this, "opening the ring screen failed: $e")
+            }
+        } else {
+            AlarmLog.w(this, "ring screen hadn't opened after ${secs}s: banner only " +
+                "(display over other apps is off)")
+        }
+    }
+
     private fun buildNotification(): Notification {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -483,12 +552,7 @@ class AlarmRingService : Service() {
         }
 
         val ringUi = PendingIntent.getActivity(
-            this, NOTIF_ID,
-            Intent(this, MainActivity::class.java)
-                .setAction(ACTION_RING_UI)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
-                .putExtra(AlarmScheduler.EXTRA_LABEL, label),
+            this, NOTIF_ID, ringUiIntent(),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         fun action(act: String, code: Int) = PendingIntent.getService(
@@ -500,6 +564,7 @@ class AlarmRingService : Service() {
         val text = when {
             t != null -> "♪ ${t["title"]} · ${t["artist"]}"
             toneReason != null -> "Alarm tone: $toneReason"
+            sourceName != null -> "Starting $sourceName…"
             else -> "Starting your music…"
         }
 
@@ -541,7 +606,7 @@ class AlarmRingService : Service() {
     }
 
     private fun finish(reason: String) {
-        Log.i(TAG, "alarm $reason")
+        AlarmLog.i(this@AlarmRingService, "alarm $reason")
         handler.removeCallbacksAndMessages(null)
         stopMusic()
         stopTone()

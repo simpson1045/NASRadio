@@ -313,57 +313,68 @@ class Playlists:
         finally:
             conn.close()
 
-    def remove_song(self, playlist_id, song_id):
-        """Remove a song from a playlist"""
+    def remove_song(self, playlist_id, song_id, position=None):
+        """Remove ONE entry of a song from a playlist.
+
+        A playlist can list a song twice. This used to delete every row with
+        the song id, so removing one copy wiped both (Dec 2026: I Want a New
+        Drug, Feels Like The First Time, It's Five O'Clock Somewhere). Now it
+        deletes the row at `position` when given, else the last copy.
+        """
         conn = self.db.get_connection()
         cursor = self.db.get_cursor(conn)
 
         try:
             if not self._owns(cursor, playlist_id):
                 return {"success": False, "message": "Playlist not found"}
-            # Get song duration before removing
-            cursor.execute(
-                """
-                SELECT songs.duration, playlist_songs.position
-                FROM playlist_songs
-                JOIN songs ON playlist_songs.song_id = songs.id
-                WHERE playlist_songs.playlist_id = %s AND playlist_songs.song_id = %s
-                """,
-                (playlist_id, song_id),
-            )
-            song = cursor.fetchone()
+            row = None
+            if position is not None:
+                cursor.execute(
+                    "SELECT id, position FROM playlist_songs "
+                    "WHERE playlist_id = %s AND song_id = %s AND position = %s",
+                    (playlist_id, song_id, position),
+                )
+                row = cursor.fetchone()
+            if not row:
+                cursor.execute(
+                    "SELECT id, position FROM playlist_songs "
+                    "WHERE playlist_id = %s AND song_id = %s "
+                    "ORDER BY position DESC, id DESC LIMIT 1",
+                    (playlist_id, song_id),
+                )
+                row = cursor.fetchone()
 
-            if not song:
+            if not row:
                 return {"success": False, "message": "Song not in playlist"}
 
-            removed_position = song["position"]
+            removed_position = row["position"]
 
-            # Remove song
-            cursor.execute(
-                "DELETE FROM playlist_songs WHERE playlist_id = %s AND song_id = %s",
-                (playlist_id, song_id),
-            )
+            # Remove exactly that one row
+            cursor.execute("DELETE FROM playlist_songs WHERE id = %s", (row["id"],))
 
             # Update positions of remaining songs
             cursor.execute(
                 """
-                UPDATE playlist_songs 
-                SET position = position - 1 
+                UPDATE playlist_songs
+                SET position = position - 1
                 WHERE playlist_id = %s AND position > %s
                 """,
                 (playlist_id, removed_position),
             )
 
-            # Update playlist counts
+            # Recount from the real rows (the running +1/-1 totals drifted)
             cursor.execute(
                 """
-                UPDATE playlists 
-                SET song_count = song_count - 1,
-                    total_duration = total_duration - %s,
+                UPDATE playlists
+                SET song_count = (SELECT COUNT(*) FROM playlist_songs
+                                  WHERE playlist_id = %s AND song_id IS NOT NULL),
+                    total_duration = (SELECT COALESCE(SUM(songs.duration), 0)
+                                      FROM playlist_songs JOIN songs ON songs.id = playlist_songs.song_id
+                                      WHERE playlist_songs.playlist_id = %s),
                     updated_at = %s
                 WHERE id = %s
                 """,
-                (song["duration"], datetime.now().isoformat(), playlist_id),
+                (playlist_id, playlist_id, datetime.now().isoformat(), playlist_id),
             )
 
             conn.commit()

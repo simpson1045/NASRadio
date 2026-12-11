@@ -136,6 +136,13 @@ class _AlarmsScreenState extends State<AlarmsScreen>
       if (_perms['fullScreen'] == false)
         _bannerRow("Alarms can't show over the lock screen yet.", 'Fix',
             _svc.openFullScreenSettings),
+      // Android sometimes shows only a banner even on a locked phone (Dec 3,
+      // 2026); with this the alarm opens its full screen itself.
+      if (_perms['overlay'] == false)
+        _bannerRow(
+            "For the full alarm screen every time, allow \"Display over other apps\".",
+            'Allow',
+            _svc.openOverlaySettings),
     ];
     if (rows.isEmpty) return const SizedBox.shrink();
     return Card(
@@ -311,12 +318,72 @@ class _AlarmEditorPageState extends State<_AlarmEditorPage> {
     Navigator.of(context).pop(_a);
   }
 
-  Widget _section(String title) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 20, 16, 6),
-        child: Text(title,
-            style: const TextStyle(
-                color: _accent, fontWeight: FontWeight.bold, fontSize: 15)),
+  // Dec 2, 2026 redesign (simpson1045: "Not bad. Not great."): three cards like
+  // the Clock app instead of loose headings; days on one row (the chip Wrap
+  // dropped Sunday onto its own line); fade buttons without the checkmark
+  // that squeezed "1 min" onto two lines.
+  Widget _card(List<Widget> children,
+          {EdgeInsets padding = const EdgeInsets.fromLTRB(16, 14, 16, 16)}) =>
+      // A Material (not a decorated box) so the rows' tap ripples show.
+      Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        child: Material(
+          color: Colors.white.withValues(alpha: 0.045),
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: BorderSide(color: Colors.white.withValues(alpha: 0.07)),
+          ),
+          child: Padding(
+            padding: padding,
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: children),
+          ),
+        ),
       );
+
+  Widget _cardTitle(IconData icon, String title) => Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Row(children: [
+          Icon(icon, size: 18, color: _accent),
+          const SizedBox(width: 8),
+          Text(title,
+              style: const TextStyle(
+                  color: _accent, fontWeight: FontWeight.bold, fontSize: 14)),
+        ]),
+      );
+
+  static const _hint = TextStyle(fontSize: 12, color: Colors.grey);
+
+  Widget _dayButton(int i, double size) {
+    final on = _a.hasDay(i);
+    return Material(
+      color: on ? _accent : Colors.transparent,
+      shape: CircleBorder(
+          side: BorderSide(
+              color: on ? _accent : Colors.white.withValues(alpha: 0.25))),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: () => setState(() =>
+            _a.days = on ? _a.days & ~(1 << i) : _a.days | (1 << i)),
+        child: SizedBox(
+          width: size,
+          height: size,
+          child: Center(
+            child: Text(
+              WakeAlarm.dayLetters[i],
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 15,
+                color: on ? const Color(0xFF0a1929) : Colors.white70,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -330,74 +397,87 @@ class _AlarmEditorPageState extends State<_AlarmEditorPage> {
         ],
       ),
       body: ListView(
-        padding: const EdgeInsets.only(bottom: 32),
+        padding: const EdgeInsets.only(top: 12, bottom: 32),
         children: [
-          Center(
-            child: TextButton(
-              onPressed: _pickTime,
-              child: Text(
-                _fmtTime(_a.hour, _a.minute),
-                style:
-                    const TextStyle(fontSize: 52, fontWeight: FontWeight.w300),
+          // When: the time (tap to change), the days, the label.
+          _card([
+            InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: _pickTime,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(children: [
+                  Text(
+                    _fmtTime(_a.hour, _a.minute),
+                    style: const TextStyle(
+                        fontSize: 60,
+                        fontWeight: FontWeight.w300,
+                        color: _accent,
+                        height: 1.1),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    _a.days == 0 ? 'Rings once' : _a.daysLabel,
+                    style: const TextStyle(fontSize: 13, color: Colors.white70),
+                  ),
+                ]),
               ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Wrap(
-              alignment: WrapAlignment.center,
-              spacing: 4,
-              children: [
-                for (var i = 0; i < 7; i++)
-                  FilterChip(
-                    label: Text(WakeAlarm.dayLetters[i]),
-                    showCheckmark: false,
-                    selected: _a.hasDay(i),
-                    onSelected: (on) => setState(() => _a.days =
-                        on ? _a.days | (1 << i) : _a.days & ~(1 << i)),
-                  ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(
-              _a.days == 0 ? 'No days picked: rings once.' : _a.daysLabel,
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 12, color: Colors.grey),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: TextField(
+            const SizedBox(height: 14),
+            LayoutBuilder(builder: (context, c) {
+              final size = ((c.maxWidth - 6 * 6) / 7).clamp(30.0, 44.0);
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [for (var i = 0; i < 7; i++) _dayButton(i, size)],
+              );
+            }),
+            const SizedBox(height: 16),
+            TextField(
               controller: _label,
-              decoration: const InputDecoration(labelText: 'Label'),
+              decoration: InputDecoration(
+                labelText: 'Label',
+                isDense: true,
+                prefixIcon: const Icon(Icons.label_outline, size: 20),
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12)),
+              ),
             ),
-          ),
-          _section('Wake to'),
-          ListTile(
-            leading: Icon(
-              _a.sourceType == null ? Icons.notifications_active : Icons.music_note,
-              color: _accent,
+          ]),
+          // What it plays.
+          _card([
+            Padding(
+              padding: const EdgeInsets.only(left: 12),
+              child: _cardTitle(Icons.music_note, 'Wake to'),
             ),
-            title: Text(_a.sourceLabel,
-                maxLines: 2, overflow: TextOverflow.ellipsis),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: _pickSource,
-          ),
-          if (canShuffle)
-            SwitchListTile(
-              title: const Text('Shuffle'),
-              value: _a.shuffle,
-              activeTrackColor: _accent,
-              onChanged: (v) => setState(() => _a.shuffle = v),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+              leading: Icon(
+                _a.sourceType == null
+                    ? Icons.notifications_active
+                    : Icons.queue_music,
+                color: Colors.white70,
+              ),
+              title: Text(_a.sourceLabel,
+                  maxLines: 2, overflow: TextOverflow.ellipsis),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: _pickSource,
             ),
-          _section('Wake volume'),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Row(
+            if (canShuffle)
+              SwitchListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                secondary: const Icon(Icons.shuffle, color: Colors.white70),
+                title: const Text('Shuffle'),
+                value: _a.shuffle,
+                activeTrackColor: _accent,
+                onChanged: (v) => setState(() => _a.shuffle = v),
+              ),
+          ], padding: const EdgeInsets.fromLTRB(4, 14, 4, 6)),
+          // How loud, how gently.
+          _card([
+            _cardTitle(Icons.volume_up, 'Wake volume'),
+            Row(
               children: [
-                const Icon(Icons.volume_down, color: Colors.grey),
+                const Icon(Icons.volume_down, color: Colors.grey, size: 20),
                 Expanded(
                   child: Slider(
                     value: _a.volume.toDouble(),
@@ -409,8 +489,12 @@ class _AlarmEditorPageState extends State<_AlarmEditorPage> {
                     onChanged: (v) => setState(() => _a.volume = v.round()),
                   ),
                 ),
-                Text('${_a.volume}%',
-                    style: const TextStyle(color: Colors.grey)),
+                SizedBox(
+                  width: 42,
+                  child: Text('${_a.volume}%',
+                      textAlign: TextAlign.right,
+                      style: const TextStyle(color: Colors.white70)),
+                ),
                 IconButton(
                   tooltip: 'Preview (3 seconds)',
                   icon: const Icon(Icons.play_circle_outline, color: _accent),
@@ -418,19 +502,19 @@ class _AlarmEditorPageState extends State<_AlarmEditorPage> {
                 ),
               ],
             ),
-          ),
-          const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 16),
-            child: Text(
-              "The alarm uses this level, not your phone's alarm volume. "
-              'Preview plays the alarm tone at this level.',
-              style: TextStyle(fontSize: 12, color: Colors.grey),
+            const Text(
+              "Its own level, not the phone's alarm volume. The play "
+              'button previews the tone at this level.',
+              style: _hint,
             ),
-          ),
-          _section('Fade in'),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: SegmentedButton<int>(
+            const SizedBox(height: 18),
+            _cardTitle(Icons.trending_up, 'Fade in'),
+            SegmentedButton<int>(
+              showSelectedIcon: false,
+              style: SegmentedButton.styleFrom(
+                selectedBackgroundColor: _accent,
+                selectedForegroundColor: const Color(0xFF0a1929),
+              ),
               segments: [
                 for (var i = 0; i < _fades.length; i++)
                   ButtonSegment(value: _fades[i], label: Text(_fadeLabels[i])),
@@ -441,14 +525,10 @@ class _AlarmEditorPageState extends State<_AlarmEditorPage> {
               onSelectionChanged: (s) =>
                   setState(() => _a.fadeSeconds = s.first),
             ),
-          ),
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 6, 16, 0),
-            child: Text(
-              'Starts nearly silent and rises to the wake volume.',
-              style: TextStyle(fontSize: 12, color: Colors.grey),
-            ),
-          ),
+            const SizedBox(height: 6),
+            const Text('Starts nearly silent and rises to the wake volume.',
+                style: _hint),
+          ]),
         ],
       ),
     );

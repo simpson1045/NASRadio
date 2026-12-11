@@ -26,6 +26,8 @@ import 'services/app_logger.dart';
 import 'services/alarm_service.dart';
 import 'screens/main_navigation_screen.dart';
 import 'widgets/app_back_navigator.dart';
+import 'package:quick_actions/quick_actions.dart';
+import 'screens/alarms_screen.dart';
 import 'screens/tv/tv_main_navigation_screen.dart';
 import 'screens/login_screen.dart';
 import 'screens/connect_server_screen.dart';
@@ -35,6 +37,7 @@ import 'services/admin_settings_service.dart';
 import 'services/auth_service.dart';
 import 'services/offline_service.dart';
 import 'services/update_service.dart';
+import 'services/tv_mode_service.dart';
 
 /// Heuristic: Android device with a TV-class screen. Empirically Fire
 /// TV / Android TV report widely varying logical-pixel sizes — older
@@ -160,7 +163,7 @@ Future<void> _mainGuarded() async {
     // SHOWN only after the first frame (_showDesktopWindow below): showing
     // it here, before the startup work (finding the server ~2-3 s, restore,
     // services) and runApp, gave an empty, see-through window for those
-    // seconds (Nov 16, 2026, FRAMEWORK). maximize() also shows the window,
+    // seconds (Nov 16, 2026, the laptop). maximize() also shows the window,
     // so it moves there too.
     await windowManager.waitUntilReadyToShow(windowOptions, () async {
       if (x != null && y != null) {
@@ -251,6 +254,10 @@ Future<void> _mainGuarded() async {
     return globalAudioPlayerService.queue.length;
   };
 
+  // The TV moved on by itself in a cast this phone owns: count the play.
+  globalCastService.onReceiverSongChanged =
+      globalAudioPlayerService.onOwnCastSongChanged;
+
   // Same relay for next/previous asked by a guest.
   globalCastService.onRemoteSkip = (direction) async {
     if (direction == 'previous') {
@@ -294,9 +301,19 @@ Future<void> _mainGuarded() async {
   globalWeatherService.audioPlayerService = globalAudioPlayerService;
   globalWeatherService.initialize();
 
+  TvModeService.instance.prepare();
   runApp(const NASRadioApp());
   if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
     WidgetsBinding.instance.addPostFrameCallback((_) => _showDesktopWindow());
+  }
+  // TV mode: on the TV PC this app is also the TV screen (tv_mode_service.dart).
+  // Off everywhere nasradio-tv.json doesn't say "desktop_app": true.
+  if (Platform.isWindows) {
+    TvModeService.instance.onBeforeTakeover = () {
+      final p = globalAudioPlayerService;
+      if (!p.isControlling && p.isPlaying) p.togglePlayPause();
+    };
+    unawaited(TvModeService.instance.start());
   }
 }
 
@@ -353,6 +370,7 @@ class _NASRadioAppState extends State<NASRadioApp>
     if (Platform.isAndroid) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         AlarmService.instance.init();
+        _initShortcuts();
       });
     }
   }
@@ -647,6 +665,7 @@ class _NASRadioAppState extends State<NASRadioApp>
     _mpris?.dispose();
     globalDeviceSyncService.dispose();
     globalAudioPlayerService.dispose();
+    TvModeService.instance.stop();
     super.dispose();
   }
 
@@ -665,12 +684,14 @@ class _NASRadioAppState extends State<NASRadioApp>
   void onWindowMaximize() async {
     // Restoring a minimized window that was maximized arrives as maximize.
     AppVisibility.instance.setMinimized(false);
+    if (TvModeService.instance.isActive) return;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('window_maximized', true);
   }
 
   @override
   void onWindowUnmaximize() async {
+    if (TvModeService.instance.isActive) return;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('window_maximized', false);
     await _saveWindowState();
@@ -725,6 +746,8 @@ class _NASRadioAppState extends State<NASRadioApp>
   void onWindowEvent(String eventName) {}
 
   Future<void> _saveWindowState() async {
+    // The TV screen's full-screen window is not the window to come back to.
+    if (TvModeService.instance.isActive) return;
     final isMaximized = await windowManager.isMaximized();
     if (isMaximized) {
       return;
@@ -801,7 +824,8 @@ class _NASRadioAppState extends State<NASRadioApp>
               layout: constraints.maxWidth >= LayoutScope.desktopBreakpoint
                   ? AppLayout.desktop
                   : AppLayout.mobile,
-              child: child!,
+              // The TV screen covers the app while a cast is up (the TV PC only).
+              child: TvModeLayer(child: child!),
             ),
           ),
         ),
@@ -980,4 +1004,31 @@ class _RootRouterState extends State<_RootRouter> {
       audioPlayerService: widget.audioPlayerService,
     );
   }
+}
+
+/// Long-press the app icon -> "Alarms" (Dec 2, 2026: alarms were only at the
+/// bottom of Settings). The icon is res/drawable/ic_shortcut_alarm, kept from
+/// the resource shrinker in res/raw/keep.xml.
+void _initShortcuts() {
+  const qa = QuickActions();
+  qa.initialize((type) {
+    if (type == 'alarms') _openAlarmsWhenReady();
+  });
+  qa.setShortcutItems(const [
+    ShortcutItem(
+        type: 'alarms', localizedTitle: 'Alarms', icon: 'ic_shortcut_alarm'),
+  ]);
+}
+
+/// A cold start from the shortcut arrives before the navigator exists.
+void _openAlarmsWhenReady([int attempt = 0]) {
+  final nav = NavBackController.navigatorKey.currentState;
+  if (nav == null) {
+    if (attempt < 50) {
+      Future.delayed(const Duration(milliseconds: 200),
+          () => _openAlarmsWhenReady(attempt + 1));
+    }
+    return;
+  }
+  nav.push(MaterialPageRoute(builder: (_) => const AlarmsScreen()));
 }

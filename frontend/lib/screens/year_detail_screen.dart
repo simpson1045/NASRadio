@@ -192,7 +192,7 @@ class _YearDetailScreenState extends State<YearDetailScreen> {
                 borderRadius: BorderRadius.circular(8),
                 child: album.artworkPath != null && album.artworkPath!.isNotEmpty
                     ? CachedNetworkImage(
-                        imageUrl: _apiService.getArtworkUrl(album.id),
+                        imageUrl: _apiService.getArtworkUrl(album.id, fit: 220),
                         width: double.infinity,
                         fit: BoxFit.cover,
                         placeholder: (context, url) => Container(

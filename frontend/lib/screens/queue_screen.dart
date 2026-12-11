@@ -477,6 +477,27 @@ class _QueueScreenState extends State<QueueScreen> {
         final queue = widget.audioPlayerService.queue;
         final currentIndex = widget.audioPlayerService.currentIndex;
         final isStationMode = _isStationMode;
+        final controlled = widget.audioPlayerService.controlledDeviceName;
+        if (controlled != null) {
+          return Scaffold(
+            appBar: AppBar(
+              title: const Text('Queue'),
+              backgroundColor: const Color(0xFF0d1b2a),
+            ),
+            backgroundColor: const Color(0xFF0a1929),
+            body: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(32),
+                child: Text(
+                  "The queue is on $controlled. Seeing it from here isn't "
+                  'supported yet; play, pause, skip and seek all control it.',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white70, fontSize: 15),
+                ),
+              ),
+            ),
+          );
+        }
 
         return MouseBackButtonWrapper(
           child: Scaffold(
@@ -626,7 +647,7 @@ class _QueueScreenState extends State<QueueScreen> {
                                 child: CachedNetworkImage(
                                   imageUrl: song.albumId < 0 && widget.audioPlayerService.podcastArtworkUrl != null
                                       ? widget.audioPlayerService.podcastArtworkUrl!
-                                      : _apiService.getArtworkUrl(song.albumId),
+                                      : _apiService.getArtworkUrl(song.albumId, fit: 50),
                                   width: 50,
                                   memCacheWidth: 100,
                                   height: 50,

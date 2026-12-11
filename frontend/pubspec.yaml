@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.4.19+212
+version: 1.4.20+248
 
 environment:
   sdk: ^3.8.1
@@ -108,6 +108,10 @@ dependencies:
   archive: ^3.6.1
   open_filex: ^4.5.0
   flutter_markdown: ^0.7.1
+  webview_windows: ^0.4.0
+  ffi: ^2.2.0
+  quick_actions: ^1.1.1
+  share_plus: ^12.0.2
 
 dev_dependencies:
   flutter_test:
@@ -122,7 +126,7 @@ dev_dependencies:
 
 # Linux secure storage: 1.2.3 with one line patched (Secret.hpp writes the
 # keyring item as one compact line instead of pretty-printed JSON). The raw
-# newlines broke Matt's no-password GNOME login keyring on Mint, 2026-11-24.
+# newlines broke simpson1045's no-password GNOME login keyring on Mint, 2026-11-24.
 # Upstream fixed it in 3.x, which needs flutter_secure_storage 10.
 dependency_overrides:
   flutter_secure_storage_linux:

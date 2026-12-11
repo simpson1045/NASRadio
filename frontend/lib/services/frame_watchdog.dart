@@ -8,7 +8,7 @@ import 'app_visibility.dart';
 /// Tripwire for the bug that kept coming back (Oct 26, Nov 4, Nov 9): an
 /// animation clock left running, so the app keeps drawing frames while
 /// nothing on screen moves. On Windows every frame redraws the whole window,
-/// which ran FRAMEWORK hot and froze the whole machine.
+/// which ran the laptop hot and froze the whole machine.
 ///
 /// Counts the frames actually drawn and every 10 minutes logs a summary:
 ///   🎞️ [frames] last 10 min: playing 59.8 fps (6.0m), paused 0.1 fps (4.0m)

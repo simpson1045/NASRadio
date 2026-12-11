@@ -78,7 +78,7 @@ class _AlarmRingingScreenState extends State<AlarmRingingScreen> {
     final albumId = track['albumId'] as int? ?? 0;
     final stationArt = track['art'] as String? ?? '';
     final url = albumId > 0
-        ? ApiService().getArtworkUrl(albumId)
+        ? ApiService().getArtworkUrl(albumId, fit: 88)
         : (stationArt.isNotEmpty ? stationArt : null);
     const placeholder = SizedBox(
       width: 88,

@@ -15,8 +15,12 @@ WORKDIR /app
 #   libchromaprint-tools fpcalc for AcoustID fingerprinting (pyacoustid)
 #   gcc                  any sdist fallbacks during pip install
 #   curl, unzip          deno installer + image healthcheck
+#   zbar-tools, tesseract-ocr  read the barcode / catalog number off a rip's
+#                        back-cover scan to pick the exact pressing (release_match.py)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
+    zbar-tools \
+    tesseract-ocr \
     ffmpeg \
     wavpack \
     libsndfile1 \

@@ -32,6 +32,11 @@ class MusicContextMenu extends StatefulWidget {
   final VoidCallback? onGoToAlbum;
   final VoidCallback? onGoToArtist;
   final bool hasArtistImage; // Whether artist already has an image
+  /// The song itself, when the row has it: Play Next / Add to Queue then
+  /// insert instantly. Without it they fetch it first, and on a slow server
+  /// a skip could land before the insert (Nov 27, 2026: 'Shakin'' ended up
+  /// third instead of next).
+  final Song? song;
 
   const MusicContextMenu({
     super.key,
@@ -47,6 +52,7 @@ class MusicContextMenu extends StatefulWidget {
     this.onGoToAlbum,
     this.onGoToArtist,
     this.hasArtistImage = false,
+    this.song,
   });
 
   @override
@@ -395,8 +401,8 @@ class _MusicContextMenuState extends State<MusicContextMenu> {
     try {
       if (widget.itemType == 'song') {
         // Fetch single song details (not entire library!)
-        final songData = await _apiService.getSongDetails(widget.itemId);
-        final song = Song.fromJson(songData);
+        final song = widget.song ??
+            Song.fromJson(await _apiService.getSongDetails(widget.itemId));
 
         widget.audioPlayerService!.addToQueue(song);
 
@@ -453,8 +459,8 @@ class _MusicContextMenuState extends State<MusicContextMenu> {
     try {
       if (widget.itemType == 'song') {
         // Fetch single song details (not entire library!)
-        final songData = await _apiService.getSongDetails(widget.itemId);
-        final song = Song.fromJson(songData);
+        final song = widget.song ??
+            Song.fromJson(await _apiService.getSongDetails(widget.itemId));
 
         widget.audioPlayerService!.addToQueueNext(song);
 
@@ -562,7 +568,7 @@ class _MusicContextMenuState extends State<MusicContextMenu> {
                         return ClipRRect(
                           borderRadius: BorderRadius.circular(4),
                           child: CachedNetworkImage(
-                            imageUrl: _apiService.getArtworkUrl(albumIds.first),
+                            imageUrl: _apiService.getArtworkUrl(albumIds.first, fit: size),
                             width: size,
                             height: size,
                             fit: BoxFit.cover,
@@ -584,7 +590,7 @@ class _MusicContextMenuState extends State<MusicContextMenu> {
                             physics: const NeverScrollableScrollPhysics(),
                             children: albumIds.take(4).map((albumId) {
                               return CachedNetworkImage(
-                                imageUrl: _apiService.getArtworkUrl(albumId),
+                                imageUrl: _apiService.getArtworkUrl(albumId, fit: size),
                                 fit: BoxFit.cover,
                                 placeholder: (context, url) => Container(color: const Color(0xFF1a2332)),
                                 errorWidget: (context, url, error) => Container(color: const Color(0xFF1a2332)),
@@ -793,6 +799,9 @@ class _MusicContextMenuState extends State<MusicContextMenu> {
           }
         } else if (widget.itemType == 'album') {
           final result = await _apiService.editAlbum(widget.itemId, newTitle);
+          // The queue's copies of this album's songs keep the old name
+          // otherwise (Now Playing / mini player showed "... [2CD]").
+          globalAudioPlayerService.albumRenamed(widget.itemId, newTitle);
 
           if (mounted) {
             // Check if albums were merged

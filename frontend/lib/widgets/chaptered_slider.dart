@@ -12,6 +12,13 @@ class ChapteredSlider extends StatelessWidget {
   final double value;
   final double max;
   final ValueChanged<double>? onChanged;
+  /// Called once when a drag ends (seek here when continuous seeking is
+  /// too chatty, e.g. remote-controlling another device).
+  final ValueChanged<double>? onChangeEnd;
+  final double thumbRadius;
+  /// Touch halo radius; also the slider's side inset and half its height
+  /// (Flutter's default is 24). Smaller = a more compact slider.
+  final double overlayRadius;
   final List<SongChapter> chapters;
   final Color activeTrackColor;
   final Color inactiveTrackColor;
@@ -25,6 +32,9 @@ class ChapteredSlider extends StatelessWidget {
     required this.value,
     required this.max,
     required this.onChanged,
+    this.onChangeEnd,
+    this.thumbRadius = 6,
+    this.overlayRadius = 24,
     required this.chapters,
     required this.activeTrackColor,
     required this.inactiveTrackColor,
@@ -39,7 +49,8 @@ class ChapteredSlider extends StatelessWidget {
     final slider = SliderTheme(
       data: SliderThemeData(
         trackHeight: trackHeight,
-        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+        thumbShape: RoundSliderThumbShape(enabledThumbRadius: thumbRadius),
+        overlayShape: RoundSliderOverlayShape(overlayRadius: overlayRadius),
         activeTrackColor: activeTrackColor,
         inactiveTrackColor: inactiveTrackColor,
         thumbColor: thumbColor,
@@ -49,6 +60,7 @@ class ChapteredSlider extends StatelessWidget {
         value: value.clamp(0, max <= 0 ? 1 : max),
         max: max <= 0 ? 1 : max,
         onChanged: onChanged,
+        onChangeEnd: onChangeEnd,
       ),
     );
 
@@ -65,7 +77,7 @@ class ChapteredSlider extends StatelessWidget {
           // plus overlay radius — so ticks align with the track, not the
           // widget's outer edge. Approximate; the visual alignment is
           // close enough that a pixel or two either way is invisible.
-          padding: const EdgeInsets.symmetric(horizontal: 24),
+          padding: EdgeInsets.symmetric(horizontal: overlayRadius),
           child: IgnorePointer(
             child: SizedBox(
               height: trackHeight + 6,
@@ -107,14 +119,33 @@ class _ChapterTickPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final tickHalfHeight = trackHeight / 2 + 3; // extends 3px above/below the track
     final centerY = size.height / 2;
+    // Many chapters (an audiobook: Jurassic Park has 69 over 15 h) made a
+    // barcode of full-height ticks (Nov 24, 2026). When they're dense, draw
+    // short faint marks under the track only, and merge marks that would land
+    // on top of each other. A podcast's handful of chapters is unchanged.
+    final dense = chapters.isNotEmpty && size.width / chapters.length < 14;
+    double lastX = -100;
     for (final chapter in chapters) {
       // Skip ticks at t=0 (visually indistinguishable from the track start)
       // and anything past the reported duration.
       final t = chapter.startTimeSeconds.toDouble();
       if (t <= 0 || t >= max) continue;
       final x = (t / max) * size.width;
+      final color = chapter.isSkippable ? skippableTickColor : tickColor;
+      if (dense) {
+        if (x - lastX < 5) continue;
+        lastX = x;
+        canvas.drawLine(
+          Offset(x, centerY + trackHeight / 2 + 0.5),
+          Offset(x, centerY + tickHalfHeight),
+          Paint()
+            ..color = color.withValues(alpha: 0.45)
+            ..strokeWidth = 1,
+        );
+        continue;
+      }
       final paint = Paint()
-        ..color = chapter.isSkippable ? skippableTickColor : tickColor
+        ..color = color
         ..strokeWidth = 2;
       canvas.drawLine(
         Offset(x, centerY - tickHalfHeight),

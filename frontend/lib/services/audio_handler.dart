@@ -229,9 +229,10 @@ class NASRadioAudioHandler extends BaseAudioHandler with SeekHandler {
 
   // Cover URL WITH the media token. Android Auto, the lock screen and the
   // notification fetch artUri themselves (no auth header), so a bare
-  // /api/artwork/<id> just 401s and they show no art.
+  // /api/artwork/<id> just 401s and they show no art. 1200 px: sharp on the
+  // lock screen and car display without pulling a 4000 px original.
   static String _artworkUrl(dynamic albumId) => ApiService().getArtworkUrl(
-      albumId is int ? albumId : int.parse('$albumId'));
+      albumId is int ? albumId : int.parse('$albumId'), px: 1200);
 
   void updateMediaSessionPublic() {
     // Bypass throttle for external calls (playing state changes)
@@ -346,7 +347,7 @@ class NASRadioAudioHandler extends BaseAudioHandler with SeekHandler {
       playbackState.add(
         PlaybackState(
           controls: [
-            if (_playerService.isPlayingPodcast)
+            if (_playerService.isPlayingSpokenWord)
               MediaControl(
                 androidIcon: 'drawable/ic_speed',
                 label: 'Speed ${_speedLabel(_playerService.playbackSpeed)}',
@@ -362,7 +363,7 @@ class NASRadioAudioHandler extends BaseAudioHandler with SeekHandler {
                 action: MediaAction.custom,
                 customAction: const CustomMediaAction(name: 'Favorite'),
               ),
-            if (!_playerService.isPlayingPodcast)
+            if (!_playerService.isPlayingSpokenWord)
             MediaControl(
               androidIcon: _playerService.isShuffled
                   ? 'drawable/ic_shuffle_on'
@@ -376,7 +377,7 @@ class NASRadioAudioHandler extends BaseAudioHandler with SeekHandler {
             MediaControl.skipToPrevious,
             _playerService.isPlaying ? MediaControl.pause : MediaControl.play,
             MediaControl.skipToNext,
-            if (!_playerService.isPlayingPodcast)
+            if (!_playerService.isPlayingSpokenWord)
             MediaControl(
               androidIcon: _playerService.repeatMode != RepeatMode.off
                   ? 'drawable/ic_repeat_on'
@@ -1106,7 +1107,7 @@ class NASRadioAudioHandler extends BaseAudioHandler with SeekHandler {
         final playlistId = int.parse(id.substring(id.lastIndexOf('_') + 1));
         // The phone's copy from the last time starts it instantly; the
         // server's current list is fetched behind it and saved for next
-        // time. Nov 16, 2026: Matt's Mix took 1.6 s to list (804 songs)
+        // time. Nov 16, 2026: simpson1045's Mix took 1.6 s to list (804 songs)
         // before the first song could even start buffering.
         final copy = await _loadCarListCopy(playlistId);
         final _CarList list;
@@ -1728,7 +1729,7 @@ class NASRadioAudioHandler extends BaseAudioHandler with SeekHandler {
       );
 
   bool _canFavorite(Song? s) =>
-      s != null && s.id > 0 && !s.isStation && !s.isPodcast;
+      s != null && s.id > 0 && !s.isStation && !s.isSpokenWord;
 
   Future<void> _refreshFavorite(int songId) async {
     try {
@@ -1848,7 +1849,7 @@ class NASRadioAudioHandler extends BaseAudioHandler with SeekHandler {
 
   String _albumLine(Song song) {
     final speed = _playerService.playbackSpeed;
-    return song.isPodcast && (speed - 1.0).abs() > 0.01
+    return song.isSpokenWord && (speed - 1.0).abs() > 0.01
         ? '${_speedLabel(speed)} · ${song.albumTitle}'
         : song.albumTitle;
   }

@@ -48,7 +48,7 @@ class ArtistDetailScreen extends StatefulWidget {
   State<ArtistDetailScreen> createState() => _ArtistDetailScreenState();
 }
 
-class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
+class _ArtistDetailScreenState extends State<ArtistDetailScreen> with RequestScopeMixin {
   ModalRoute<dynamic>? _ownRoute;
 
   @override
@@ -171,7 +171,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
   @override
   void initState() {
     super.initState();
-    _loadArtist();
+    scoped(_loadArtist);
     widget.audioPlayerService.addListener(_onMainPlayerChanged);
   }
 
@@ -774,7 +774,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                             ? ClipRRect(
                                 borderRadius: BorderRadius.circular(4),
                                 child: CachedNetworkImage(
-                                  imageUrl: _apiService.getArtworkUrl(album.id),
+                                  imageUrl: _apiService.getArtworkUrl(album.id, fit: 50),
                                   width: 50,
                                   memCacheWidth: 100,
                                   height: 50,
@@ -892,6 +892,9 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
       List<Song> allSongs = [];
 
       for (final album in _albums) {
+        // Left the artist page: stop fetching the rest (it kept going
+        // through every album, then started playback anyway).
+        if (!mounted) return;
         final albumData = await _apiService.getAlbum(album.id);
         final songs = (albumData['songs'] as List).map((json) {
           json['artist_name'] = albumData['artist_name'];
@@ -900,6 +903,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
         }).toList();
         allSongs.addAll(songs);
       }
+      if (!mounted) return;
 
       if (allSongs.isEmpty) {
         ScaffoldMessenger.of(
@@ -1499,7 +1503,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                                     borderRadius: BorderRadius.circular(4),
                                     child: CachedNetworkImage(
                                       imageUrl: _apiService.getArtworkUrl(
-                                        track['album_id'],
+                                        track['album_id'], fit: 45,
                                       ),
                                       width: 45,
                                       height: 45,
@@ -1664,7 +1668,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                                     borderRadius: BorderRadius.circular(4),
                                     child: CachedNetworkImage(
                                       imageUrl: _apiService.getArtworkUrl(
-                                        track['album_id'],
+                                        track['album_id'], fit: 45,
                                       ),
                                       width: 45,
                                       height: 45,
@@ -1952,7 +1956,7 @@ class _ArtistDetailScreenState extends State<ArtistDetailScreen> {
                 leading: ClipRRect(
                   borderRadius: BorderRadius.circular(4),
                   child: CachedNetworkImage(
-                    imageUrl: _apiService.getArtworkUrl(song.albumId),
+                    imageUrl: _apiService.getArtworkUrl(song.albumId, fit: 50),
                     width: 50,
                     memCacheWidth: 100,
                     height: 50,

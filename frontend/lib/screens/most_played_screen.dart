@@ -149,7 +149,7 @@ class _MostPlayedScreenState extends State<MostPlayedScreen> {
                                 borderRadius: BorderRadius.circular(4),
                                 child: CachedNetworkImage(
                                   imageUrl: _apiService.getArtworkUrl(
-                                    song.albumId,
+                                    song.albumId, fit: 50,
                                   ),
                                   width: 50,
                                   height: 50,
@@ -293,6 +293,7 @@ class _MostPlayedScreenState extends State<MostPlayedScreen> {
                               MusicContextMenu(
                                 itemType: 'song',
                                 itemId: song.id,
+                                song: song,
                                 itemName: song.title,
                                 audioPlayerService: widget.audioPlayerService,
                               ),

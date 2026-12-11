@@ -5,7 +5,7 @@ import 'app_visibility.dart';
 
 /// Catches the app's main thread getting stuck, and says what it was doing.
 ///
-/// FRAMEWORK (Nov 2026): the app froze for seconds right after playback
+/// the laptop (Nov 2026): the app froze for seconds right after playback
 /// started while time kept moving (the scrubber jumped afterwards, catching
 /// up on stale position updates). A 200 ms timer can't fire while the main
 /// thread is blocked, so a long gap between ticks = a stall. The report lists

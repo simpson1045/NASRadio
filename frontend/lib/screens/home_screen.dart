@@ -264,7 +264,7 @@ class _HomeScreenState extends State<HomeScreen>
                   ? ClipRRect(
                       borderRadius: BorderRadius.circular(4),
                       child: CachedNetworkImage(
-                        imageUrl: _apiService.getArtworkUrl(album.id),
+                        imageUrl: _apiService.getArtworkUrl(album.id, fit: 50),
                         width: 50,
                         memCacheWidth: 100,
                         height: 50,
@@ -337,7 +337,7 @@ class _HomeScreenState extends State<HomeScreen>
           leading: ClipRRect(
             borderRadius: BorderRadius.circular(4),
             child: CachedNetworkImage(
-              imageUrl: _apiService.getArtworkUrl(song.albumId),
+              imageUrl: _apiService.getArtworkUrl(song.albumId, fit: 50),
               width: 50,
               memCacheWidth: 100,
               height: 50,
@@ -441,6 +441,7 @@ class _HomeScreenState extends State<HomeScreen>
               MusicContextMenu(
                 itemType: 'song',
                 itemId: song.id,
+                song: song,
                 itemName: song.title,
                 audioPlayerService: widget.audioPlayerService,
               ),

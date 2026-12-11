@@ -358,7 +358,7 @@ class _TvTrackRow extends StatelessWidget {
               ClipRRect(
                 borderRadius: BorderRadius.circular(4),
                 child: CachedNetworkImage(
-                  imageUrl: apiService.getArtworkUrl(song.albumId),
+                  imageUrl: apiService.getArtworkUrl(song.albumId, fit: 48),
                   width: 48,
                   memCacheWidth: 96,
                   height: 48,
