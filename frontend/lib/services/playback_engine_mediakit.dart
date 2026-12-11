@@ -94,6 +94,9 @@ class MediaKitEngine implements PlaybackEngine {
 
   final List<StreamSubscription> _subs = [];
 
+  /// When the playlist last rolled into the lookahead (see completed below).
+  DateTime _lastAdvanceAt = DateTime.fromMillisecondsSinceEpoch(0);
+
   void _wireStreams() {
     // Playlist index changes signal gapless advancement. media_kit fires
     // index increments as it rolls from [current] to [next]. We ignore
@@ -111,6 +114,7 @@ class MediaKitEngine implements PlaybackEngine {
         // next is now playing. The held lookahead is now the current
         // track; clear it so the app hands us a fresh one via setNext.
         _lastIndex = idx;
+        _lastAdvanceAt = DateTime.now();
         // Its ReplayGain first, before anything else runs.
         final g = _next?.gain;
         if (g != null && g != _gain) {
@@ -127,10 +131,21 @@ class MediaKitEngine implements PlaybackEngine {
     // completed fires when the WHOLE playlist ends (PlaylistMode.none).
     // With our 2-slot model that means: the last loaded item finished
     // and there was no further lookahead to roll to.
+    // ...in theory. In practice media_kit reports completed at the end of
+    // EVERY item, including the gapless roll into the lookahead (Dec 11,
+    // 2026: the Grinch story "ended" after each track, the app stopped
+    // itself on top of the roll, and the next track sat at 0:00 until the
+    // stall watchdog skipped it). Only the end of the last loaded item,
+    // with no lookahead and no roll just now, is a real end.
     _subs.add(_player.stream.completed.listen((done) {
-      if (done && !_reconciling) {
-        _completedController.add(null);
+      if (!done || _reconciling) return;
+      final pl = _player.state.playlist;
+      if (_next != null || pl.index < pl.medias.length - 1) return;
+      if (DateTime.now().difference(_lastAdvanceAt) <
+          const Duration(seconds: 2)) {
+        return;
       }
+      _completedController.add(null);
     }));
 
     _subs.add(_player.stream.buffering.listen((b) {

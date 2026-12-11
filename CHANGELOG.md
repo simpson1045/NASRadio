@@ -39,7 +39,8 @@ changes since 1.4.19.
 **Playback**
 - Albums play gaplessly: crossfade stands down between tracks of the same
   album played in order, and on computers the next track is opened before
-  the current one ends.
+  the current one ends. The hand-off between tracks no longer stalls or
+  skips the next track on Windows and Linux.
 - When the server stops answering, the player holds the song and picks
   back up on its own once it's back, instead of skipping through your queue.
 - Pausing right after skipping a song sticks.

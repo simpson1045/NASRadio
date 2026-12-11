@@ -1132,6 +1132,13 @@ class AudioPlayerService extends ChangeNotifier {
     // ---- onCompleted: slot 0 ended with NO lookahead ------------------
     _engineSubs.add(deck.onCompleted.listen((_) {
       if (_isCrossfading) return;
+      // Safety net: with a lookahead still queued the engine rolls into it
+      // (onAdvanced). Stopping or reloading here would land on top of that.
+      if (deck.nextItem != null && !isPlayingPodcast && !isPlayingAudiobook) {
+        AppLogger.instance.info('[player.complete] ignored: the engine still '
+            'has "${deck.nextItem?.title ?? '?'}" queued (gapless roll)');
+        return;
+      }
       AppLogger.instance.info(
         '[player.complete] onCompleted queueIdx=$_currentIndex/${_queue.length} '
         'repeatMode=$_repeatMode podcast=$isPlayingPodcast',
