@@ -79,8 +79,16 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with: { channel: stable, flutter-version: 3.44.x, cache: true }
+      # Flutter straight from git, not subosito/flutter-action: since Dec 2026
+      # the action dies on the windows-2022 image in ~13 s with exit 127
+      # ("command not found"), before Flutter is installed. 3.44.1 = the
+      # version the other builds use.
+      - name: Install Flutter 3.44.1
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch 3.44.1 https://github.com/flutter/flutter.git C:\flutter
+          "C:\flutter\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - run: flutter --version
       - run: flutter pub get
         working-directory: frontend
       - run: flutter build windows --release
